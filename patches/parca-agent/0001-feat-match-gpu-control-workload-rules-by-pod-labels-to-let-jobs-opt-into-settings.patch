@@ -1,0 +1,597 @@
+From b00e897ca71bc9a883bdda68fd2c7ae883262900 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 16:04:17 +0000
+Subject: [PATCH] parcagpu: match GPU control workload rules by pod labels
+
+A workload rule in --gpu-control-file matches a process only by its
+exact service.name, so turning PC sampling on for one job means
+adding a rule with that job's name to the agent's settings. A job
+can't opt itself in from its own manifest.
+
+Rules can now match on pod_labels: every listed label must be on the
+process's pod. A rule takes a name, pod_labels, or both. The first
+matching rule wins, and a rule with a namespace still beats one
+without. A process named by its own service.name now also gets its
+pod's namespace and labels once pod discovery sees the pod.
+---
+ flags/flags.go                     |  2 +-
+ main.go                            |  7 +--
+ parcagpu/README.md                 | 18 ++++---
+ parcagpu/control/identity.go       | 38 +++++++++-----
+ parcagpu/control/identity_test.go  | 30 ++++++++---
+ parcagpu/control/scheduler.go      | 34 +++++++++----
+ parcagpu/control/scheduler_test.go | 19 +++++++
+ parcagpu/control/settings.go       | 82 +++++++++++++++++++-----------
+ parcagpu/control/settings_test.go  | 21 ++++++--
+ reporter/metadata/workload.go      |  4 +-
+ reporter/metadata/workload_test.go |  2 +-
+ 11 files changed, 183 insertions(+), 74 deletions(-)
+
+diff --git a/flags/flags.go b/flags/flags.go
+index 56aaff31..8f4c5a0e 100644
+--- a/flags/flags.go
++++ b/flags/flags.go
+@@ -257,7 +257,7 @@ type FlagsGpuControl struct {
+ 	BlockingCalls     bool          `default:"false" help:"Have instrumented CUDA processes report host time blocked in CUDA API calls (parcagpu's cuda_blocking_call probe). Its callbacks run on every covered API call, so it costs more than the other probes. Needs --gpu-pc-sampling-control; without it, PARCAGPU_BLOCKING_CALLS in each process's environment decides."`
+ 	BlockingThreshold time.Duration `default:"0" help:"Threshold for reporting host time blocked in CUDA API calls, in whole microseconds up to 1s (as PARCAGPU_BLOCKING_THRESHOLD_US): calls blocked at least this long are reported, shorter ones with probability duration/threshold. 0 leaves it to each process: its PARCAGPU_BLOCKING_THRESHOLD_US, else 10us. Only matters with --gpu-control-blocking-calls. Needs --gpu-pc-sampling-control and parcagpu with control schema 3."`
+ 	MetadataRefresh   time.Duration `default:"0" help:"How often instrumented CUDA processes re-emit cubins, the stall reason map and their GPU configuration, in whole milliseconds (as PARCAGPU_METADATA_REFRESH_MS). A profiler that attaches late gets them only at the next refresh. 0 leaves it to each process: its PARCAGPU_METADATA_REFRESH_MS, else 30s. Needs --gpu-pc-sampling-control and parcagpu with control schema 3."`
+-	File              string        `default:""  help:"Settings file, re-read every 5s, that changes GPU control settings while parca-agent runs, e.g. a mounted ConfigMap. YAML with any of pc_sampling (bool), factor, window, gap, turn, scope, rate_limit, graph_rate_limit, kernel_stats (bool), blocking_calls (bool), blocking_threshold, metadata_refresh, pc_hw_buffer_mb; a key that is absent keeps the flag's value. workloads lists overrides for some workloads: each has a name (the service.name a process declares in OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES or its process context, else the one OTel infers from its Kubernetes pod), an optional namespace (its service.namespace or pod namespace), and any of the keys above but turn and scope. Needs --gpu-pc-sampling-control."`
++	File              string        `default:""  help:"Settings file, re-read every 5s, that changes GPU control settings while parca-agent runs, e.g. a mounted ConfigMap. YAML with any of pc_sampling (bool), factor, window, gap, turn, scope, rate_limit, graph_rate_limit, kernel_stats (bool), blocking_calls (bool), blocking_threshold, metadata_refresh, pc_hw_buffer_mb; a key that is absent keeps the flag's value. workloads lists overrides for some workloads: each has a name (the service.name a process declares in OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES or its process context, else the one OTel infers from its Kubernetes pod), pod_labels (labels its Kubernetes pod must all have), or both, an optional namespace (its service.namespace or pod namespace), and any of the keys above but turn and scope. Needs --gpu-pc-sampling-control."`
+ 	HTTP              bool          `default:"false" help:"Serve the GPU control settings at /gpu-control on --http-address: GET shows them, PUT changes them (a body as in --gpu-control-file). Needs --gpu-pc-sampling-control."`
+ }
+ 
+diff --git a/main.go b/main.go
+index 3e686d09..c38d1302 100644
+--- a/main.go
++++ b/main.go
+@@ -779,13 +779,14 @@ func mainWithExitCode() flags.ExitCode {
+ 
+ 	if ctl := gpuControl.Load(); ctl != nil {
+ 		// Workload settings match processes by the service.name profiles
+-		// carry, else by the one OTel infers from their pod.
++		// carry, else by the one OTel infers from their pod, and by their
++		// pod's labels.
+ 		labels := parcaReporter.ProcessLabels()
+ 		ctl.NameWith(control.Namers{
+ 			Resource: func(pid int) (attribute.Set, bool) { return processResource(libpf.PID(pid)) },
+-			Workload: func(pid int) (string, string, bool) {
++			Workload: func(pid int) (control.Pod, bool) {
+ 				w, ok := labels.Workload(libpf.PID(pid))
+-				return w.Name, w.Namespace, ok
++				return control.Pod{Name: w.Name, Namespace: w.Namespace, Labels: w.Labels}, ok
+ 			},
+ 		})
+ 	}
+diff --git a/parcagpu/README.md b/parcagpu/README.md
+index 94c7eb49..dee94718 100644
+--- a/parcagpu/README.md
++++ b/parcagpu/README.md
+@@ -127,15 +127,21 @@ workloads:
+     blocking_calls: true
+   - name: batch-train
+     pc_sampling: false
++  - pod_labels:            # every label must be on the process's pod
++      example.com/pc-sampling: "true"
++    pc_sampling: true
+ ```
+ 
+ A process is named by the OTel `service.name` it declares (`OTEL_SERVICE_NAME`,
+-`service.name` in `OTEL_RESOURCE_ATTRIBUTES`, or its process context) or, failing
+-that, the one OTel infers from its Kubernetes pod. An entry with a `namespace`
+-beats one without. Each entry can override any key but `turn` and `scope`, which
+-are about sharing a GPU and so only global. A process that matches no entry
+-gets the global settings, and one that is renamed later (an SDK publishing its
+-process context after start) moves to its workload's settings at the next tick.
++`service.name` in `OTEL_RESOURCE_ATTRIBUTES`, or its process context) or,
++failing that, the one OTel infers from its Kubernetes pod. An entry can match by
++`name`, by `pod_labels`, or both, so a workload can opt into settings with a
++label in its own manifest. A process gets the first entry it matches, except
++that an entry with a `namespace` beats one without. Each entry can override any
++key but `turn` and `scope`, which are about sharing a GPU and so only global. A
++process that matches no entry gets the global settings, and one that is renamed
++later (an SDK publishing its process context after start) moves to its
++workload's settings at the next tick.
+ 
+ ### Metrics
+ 
+diff --git a/parcagpu/control/identity.go b/parcagpu/control/identity.go
+index 30804604..5a197bea 100644
+--- a/parcagpu/control/identity.go
++++ b/parcagpu/control/identity.go
+@@ -30,6 +30,16 @@ type Identity struct {
+ 	ServiceNamespace string
+ 	// K8sNamespace is its pod's namespace.
+ 	K8sNamespace string
++	// PodLabels are its pod's labels. Shared with pod discovery: read only.
++	PodLabels map[string]string
++}
++
++// Pod is what pod discovery knows of a process's Kubernetes pod.
++type Pod struct {
++	// Name is the service.name OTel infers for the pod's container.
++	Name      string
++	Namespace string
++	Labels    map[string]string
+ }
+ 
+ // Namers look up what names a process. Either may be nil.
+@@ -39,9 +49,10 @@ type Namers struct {
+ 	// OTEL_RESOURCE_ATTRIBUTES or its process context. ok is false if the
+ 	// profiler hasn't seen pid yet.
+ 	Resource func(pid int) (res attribute.Set, ok bool)
+-	// Workload returns the service.name OTel infers for pid's Kubernetes
+-	// pod, and the pod's namespace, from what pod discovery has cached.
+-	Workload func(pid int) (name, namespace string, ok bool)
++	// Workload returns pid's Kubernetes pod: the service.name OTel infers
++	// for it, its namespace and its labels, from what pod discovery has
++	// cached.
++	Workload func(pid int) (pod Pod, ok bool)
+ }
+ 
+ // podRetry paces Kubernetes lookups for a process its resource doesn't name:
+@@ -122,9 +133,9 @@ func (ps *procs) active(pid int, res attribute.Set) {
+ 	p.lastActive = now
+ 	n := ps.namers
+ 	newRes := res.Len() > 0 && (!p.resSeen || res.Equivalent() != p.resKey)
+-	// Not named by its resource, and discovery hadn't seen its pod: it may
+-	// have by now.
+-	retryPod := !newRes && !p.named && p.id.K8sNamespace == "" && n.Workload != nil &&
++	// Discovery hadn't seen its pod: it may have by now. A process its
++	// resource names still needs the pod's namespace and labels.
++	retryPod := !newRes && p.id.K8sNamespace == "" && n.Workload != nil &&
+ 		now.Sub(p.podLookup) >= podRetry
+ 	if newRes {
+ 		p.resSeen, p.resKey = true, res.Equivalent()
+@@ -143,13 +154,16 @@ func (ps *procs) active(pid int, res attribute.Set) {
+ 		}
+ 		ps.mu.Unlock()
+ 	case retryPod:
+-		name, ns, ok := n.Workload(pid)
++		pod, ok := n.Workload(pid)
+ 		if !ok {
+ 			return
+ 		}
+ 		ps.mu.Lock()
+-		if p := ps.m[pid]; p != nil && !p.named {
+-			p.id.Name, p.id.K8sNamespace = name, ns
++		if p := ps.m[pid]; p != nil {
++			if !p.named {
++				p.id.Name = pod.Name
++			}
++			p.id.K8sNamespace, p.id.PodLabels = pod.Namespace, pod.Labels
+ 		}
+ 		ps.mu.Unlock()
+ 	}
+@@ -198,10 +212,10 @@ func identify(n Namers, pid int, res attribute.Set) (id Identity, named bool) {
+ 		id.ServiceNamespace = v.AsString()
+ 	}
+ 	if n.Workload != nil {
+-		if name, ns, ok := n.Workload(pid); ok {
+-			id.K8sNamespace = ns
++		if pod, ok := n.Workload(pid); ok {
++			id.K8sNamespace, id.PodLabels = pod.Namespace, pod.Labels
+ 			if id.Name == "" {
+-				id.Name = name
++				id.Name = pod.Name
+ 			}
+ 		}
+ 	}
+diff --git a/parcagpu/control/identity_test.go b/parcagpu/control/identity_test.go
+index 7a9212f5..dc71ddbe 100644
+--- a/parcagpu/control/identity_test.go
++++ b/parcagpu/control/identity_test.go
+@@ -14,6 +14,7 @@
+ package control
+ 
+ import (
++	"reflect"
+ 	"testing"
+ 	"time"
+ 
+@@ -29,7 +30,8 @@ func resource(kv ...string) attribute.Set {
+ }
+ 
+ func TestIdentify(t *testing.T) {
+-	pod := Namers{Workload: func(int) (string, string, bool) { return "deploy", "ml", true }}
++	labels := map[string]string{"tier": "gold"}
++	pod := Namers{Workload: func(int) (Pod, bool) { return Pod{"deploy", "ml", labels}, true }}
+ 	for _, tc := range []struct {
+ 		name  string
+ 		n     Namers
+@@ -41,13 +43,13 @@ func TestIdentify(t *testing.T) {
+ 		{"resource", Namers{}, resource("service.name", "vllm", "service.namespace", "prod"),
+ 			Identity{Name: "vllm", ServiceNamespace: "prod"}, true},
+ 		{"resource beats pod", pod, resource("service.name", "vllm"),
+-			Identity{Name: "vllm", K8sNamespace: "ml"}, true},
+-		{"pod", pod, attribute.Set{}, Identity{Name: "deploy", K8sNamespace: "ml"}, false},
++			Identity{Name: "vllm", K8sNamespace: "ml", PodLabels: labels}, true},
++		{"pod", pod, attribute.Set{}, Identity{Name: "deploy", K8sNamespace: "ml", PodLabels: labels}, false},
+ 		{"unknown_service is no name", pod, resource("service.name", "unknown_service:python"),
+-			Identity{Name: "deploy", K8sNamespace: "ml"}, false},
++			Identity{Name: "deploy", K8sNamespace: "ml", PodLabels: labels}, false},
+ 	} {
+ 		id, named := identify(tc.n, 1, tc.res)
+-		if id != tc.want || named != tc.named {
++		if !reflect.DeepEqual(id, tc.want) || named != tc.named {
+ 			t.Errorf("%s: %+v %v, want %+v %v", tc.name, id, named, tc.want, tc.named)
+ 		}
+ 	}
+@@ -68,9 +70,9 @@ func TestProcsNaming(t *testing.T) {
+ 			}
+ 			return resource("service.name", "early"), true
+ 		},
+-		Workload: func(int) (string, string, bool) {
++		Workload: func(int) (Pod, bool) {
+ 			podLookups++
+-			return "deploy", "ml", podSeen
++			return Pod{"deploy", "ml", map[string]string{"tier": "gold"}}, podSeen
+ 		},
+ 	})
+ 	name := func(pid int) string { _, id := ps.lookup(pid); return id.Name }
+@@ -128,6 +130,20 @@ func TestProcsNaming(t *testing.T) {
+ 		t.Fatal("looked the pod up again after it was found")
+ 	}
+ 
++	// A process its resource names still gets its pod's namespace and
++	// labels once discovery sees the pod, and keeps its name.
++	podSeen = false
++	ps.active(4, resource("service.name", "named"))
++	podSeen = true
++	ps.mu.Lock()
++	ps.m[4].podLookup = time.Time{}
++	ps.mu.Unlock()
++	ps.active(4, attribute.Set{})
++	if _, id := ps.lookup(4); id.Name != "named" || id.K8sNamespace != "ml" || id.PodLabels["tier"] != "gold" {
++		t.Fatalf("named process after pod lookup: %+v", id)
++	}
++	ps.forget(4)
++
+ 	// Prune drops what procctl doesn't control once idle.
+ 	ps.prune(func(pid int) bool { return pid == 1 }, time.Now().Add(time.Hour), time.Minute)
+ 	if _, ok := ps.m[1]; !ok || len(ps.m) != 1 {
+diff --git a/parcagpu/control/scheduler.go b/parcagpu/control/scheduler.go
+index b9a7dd56..60016750 100644
+--- a/parcagpu/control/scheduler.go
++++ b/parcagpu/control/scheduler.go
+@@ -77,26 +77,38 @@ type schedConfig struct {
+ // workloadRule gives the processes of one workload their own settings.
+ type workloadRule struct {
+ 	name, namespace string
++	podLabels       map[string]string
+ 	label           string // WorkloadSettings.Label
+ 	settings        procSettings
+ }
+ 
+-// workload returns the index of the rule id matches, or -1. A rule with a
+-// namespace beats one without.
+-func (c *schedConfig) workload(id Identity) int {
+-	if id.Name == "" {
+-		return -1
++// matches reports whether id fits every condition r sets.
++func (r workloadRule) matches(id Identity) bool {
++	if r.name != "" && r.name != id.Name {
++		return false
++	}
++	if r.namespace != "" && r.namespace != id.ServiceNamespace && r.namespace != id.K8sNamespace {
++		return false
++	}
++	for k, v := range r.podLabels {
++		if got, ok := id.PodLabels[k]; !ok || got != v {
++			return false
++		}
+ 	}
++	return true
++}
++
++// workload returns the index of the first rule id matches, or -1. A rule
++// with a namespace beats one without.
++func (c *schedConfig) workload(id Identity) int {
+ 	found := -1
+ 	for i, w := range c.workloads {
+ 		switch {
+-		case w.name != id.Name:
+-		case w.namespace == "":
+-			if found < 0 {
+-				found = i
+-			}
+-		case w.namespace == id.ServiceNamespace || w.namespace == id.K8sNamespace:
++		case !w.matches(id):
++		case w.namespace != "":
+ 			return i
++		case found < 0:
++			found = i
+ 		}
+ 	}
+ 	return found
+diff --git a/parcagpu/control/scheduler_test.go b/parcagpu/control/scheduler_test.go
+index b9e9cbb6..33007c93 100644
+--- a/parcagpu/control/scheduler_test.go
++++ b/parcagpu/control/scheduler_test.go
+@@ -449,9 +449,19 @@ func TestWorkloadSettings(t *testing.T) {
+ }
+ 
+ func TestWorkloadMatch(t *testing.T) {
++	gold := map[string]string{"tier": "gold"}
+ 	c := schedConfig{workloads: []workloadRule{
+ 		{name: "a"}, {name: "a", namespace: "prod"}, {name: "b", namespace: "dev"},
++		{podLabels: gold}, {name: "c", podLabels: map[string]string{"tier": "gold", "gpu": "h100"}},
++		{namespace: "prod", podLabels: gold},
+ 	}}
++	labeled := func(id Identity, kv ...string) Identity {
++		id.PodLabels = map[string]string{}
++		for i := 0; i+1 < len(kv); i += 2 {
++			id.PodLabels[kv[i]] = kv[i+1]
++		}
++		return id
++	}
+ 	for _, tc := range []struct {
+ 		id   Identity
+ 		want int
+@@ -464,6 +474,15 @@ func TestWorkloadMatch(t *testing.T) {
+ 		{Identity{Name: "b"}, -1},
+ 		{Identity{Name: "b", K8sNamespace: "dev"}, 2},
+ 		{Identity{Name: "c"}, -1},
++		// Pod labels: every label must match; the first rule that fits wins,
++		// and a rule with a namespace beats one without.
++		{labeled(Identity{}, "tier", "gold"), 3},
++		{labeled(Identity{Name: "x"}, "tier", "silver"), -1},
++		{labeled(Identity{Name: "a"}, "tier", "gold"), 0},
++		{labeled(Identity{Name: "c"}, "tier", "gold", "gpu", "h100"), 3},
++		{labeled(Identity{Name: "x", K8sNamespace: "prod"}, "tier", "gold"), 5},
++		{labeled(Identity{Name: "a", K8sNamespace: "prod"}, "tier", "gold"), 1},
++		{labeled(Identity{Name: "x"}, "gpu", "h100"), -1},
+ 	} {
+ 		if got := c.workload(tc.id); got != tc.want {
+ 			t.Errorf("%+v: rule %d, want %d", tc.id, got, tc.want)
+diff --git a/parcagpu/control/settings.go b/parcagpu/control/settings.go
+index ab64ff17..ce2eb7f2 100644
+--- a/parcagpu/control/settings.go
++++ b/parcagpu/control/settings.go
+@@ -21,10 +21,13 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"io/fs"
++	"maps"
+ 	"math"
+ 	"net/http"
+ 	"os"
+ 	"reflect"
++	"slices"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/prometheus/client_golang/prometheus"
+@@ -103,15 +106,21 @@ type Settings struct {
+ // workload, matched by the OTel service.name the process declares
+ // (OTEL_SERVICE_NAME, service.name in OTEL_RESOURCE_ATTRIBUTES, or its
+ // process context) or, failing that, the one OTel infers from its
+-// Kubernetes pod. Each field that is set replaces the global setting. Turn
+-// and Scope are about sharing a GPU between processes, so only the global
+-// ones apply.
++// Kubernetes pod, by its pod's labels, or both. Each field that is set
++// replaces the global setting. Turn and Scope are about sharing a GPU
++// between processes, so only the global ones apply.
+ type WorkloadSettings struct {
++	// Name, if set, matches processes of that service.name. A rule needs a
++	// Name, PodLabels, or both.
+ 	Name string
+-	// Namespace, if set, narrows Name to processes whose service.namespace
+-	// or Kubernetes namespace it is. A rule with a Namespace beats one
+-	// without.
++	// Namespace, if set, narrows the rule to processes whose
++	// service.namespace or Kubernetes namespace it is. A rule with a
++	// Namespace beats one without.
+ 	Namespace string
++	// PodLabels, if set, narrows the rule to processes whose Kubernetes pod
++	// has every one of these labels with these values, so a workload can
++	// opt into settings from its own manifest.
++	PodLabels map[string]string
+ 
+ 	PCSampling     *bool
+ 	Factor         *uint32
+@@ -127,12 +136,22 @@ type WorkloadSettings struct {
+ 	BlockingThreshold *time.Duration
+ }
+ 
+-// Label is how metrics and logs name w: "namespace/name", or "name".
++// Label is how metrics and logs name w: "namespace/name", or "name",
++// followed by its pod labels in braces, sorted by key:
++// "ml/vllm{tier=gold}", "{pc-sampling=true}".
+ func (w WorkloadSettings) Label() string {
+-	if w.Namespace == "" {
+-		return w.Name
++	label := w.Name
++	if w.Namespace != "" {
++		label = w.Namespace + "/" + label
+ 	}
+-	return w.Namespace + "/" + w.Name
++	if len(w.PodLabels) == 0 {
++		return label
++	}
++	pairs := make([]string, 0, len(w.PodLabels))
++	for _, k := range slices.Sorted(maps.Keys(w.PodLabels)) {
++		pairs = append(pairs, k+"="+w.PodLabels[k])
++	}
++	return label + "{" + strings.Join(pairs, ",") + "}"
+ }
+ 
+ // over returns s with w's overrides applied.
+@@ -183,14 +202,17 @@ func (s Settings) Validate() error {
+ 	if err := s.validateGlobal(); err != nil {
+ 		return err
+ 	}
+-	seen := map[[2]string]bool{}
++	seen := map[string]bool{}
+ 	for _, w := range s.Workloads {
+-		if w.Name == "" {
+-			return errors.New("workload without a name")
++		if w.Name == "" && len(w.PodLabels) == 0 {
++			return errors.New("workload without a name or pod_labels")
++		}
++		if _, ok := w.PodLabels[""]; ok {
++			return fmt.Errorf("workload %q: pod label without a key", w.Label())
+ 		}
+-		key := [2]string{w.Namespace, w.Name}
++		key := w.Label()
+ 		if seen[key] {
+-			return fmt.Errorf("workload %q appears twice", w.Label())
++			return fmt.Errorf("workload %q appears twice", key)
+ 		}
+ 		seen[key] = true
+ 		if err := w.over(s).validateGlobal(); err != nil {
+@@ -253,7 +275,7 @@ func (s Settings) schedConfig() schedConfig {
+ 	c := schedConfig{procSettings: s.procSettings(), turn: s.Turn, scope: s.Scope}
+ 	for _, w := range s.Workloads {
+ 		c.workloads = append(c.workloads, workloadRule{
+-			name: w.Name, namespace: w.Namespace, label: w.Label(),
++			name: w.Name, namespace: w.Namespace, podLabels: w.PodLabels, label: w.Label(),
+ 			settings: w.over(s).procSettings(),
+ 		})
+ 	}
+@@ -284,16 +306,17 @@ type file struct {
+ 
+ // workloadFile is one entry of the file's workloads.
+ type workloadFile struct {
+-	Name           string    `yaml:"name"`
+-	Namespace      string    `yaml:"namespace,omitempty"`
+-	PCSampling     *bool     `yaml:"pc_sampling,omitempty"`
+-	Factor         *uint32   `yaml:"factor,omitempty"`
+-	Window         *duration `yaml:"window,omitempty"`
+-	Gap            *duration `yaml:"gap,omitempty"`
+-	RateLimit      *uint32   `yaml:"rate_limit,omitempty"`
+-	GraphRateLimit *uint32   `yaml:"graph_rate_limit,omitempty"`
+-	KernelStats    *bool     `yaml:"kernel_stats,omitempty"`
+-	BlockingCalls  *bool     `yaml:"blocking_calls,omitempty"`
++	Name           string            `yaml:"name,omitempty"`
++	Namespace      string            `yaml:"namespace,omitempty"`
++	PodLabels      map[string]string `yaml:"pod_labels,omitempty"`
++	PCSampling     *bool             `yaml:"pc_sampling,omitempty"`
++	Factor         *uint32           `yaml:"factor,omitempty"`
++	Window         *duration         `yaml:"window,omitempty"`
++	Gap            *duration         `yaml:"gap,omitempty"`
++	RateLimit      *uint32           `yaml:"rate_limit,omitempty"`
++	GraphRateLimit *uint32           `yaml:"graph_rate_limit,omitempty"`
++	KernelStats    *bool             `yaml:"kernel_stats,omitempty"`
++	BlockingCalls  *bool             `yaml:"blocking_calls,omitempty"`
+ 
+ 	PCHWBufferMB      *uint32   `yaml:"pc_hw_buffer_mb,omitempty"`
+ 	MetadataRefresh   *duration `yaml:"metadata_refresh,omitempty"`
+@@ -377,10 +400,11 @@ func ParseSettings(b []byte, base Settings) (Settings, error) {
+ 	for _, w := range f.Workloads {
+ 		if w.Turn != nil || w.Scope != nil {
+ 			return base, fmt.Errorf("workload %q: turn and scope are about sharing a GPU, "+
+-				"so they can only be set for every workload, at the top level", w.Name)
++				"so they can only be set for every workload, at the top level",
++				WorkloadSettings{Name: w.Name, Namespace: w.Namespace, PodLabels: w.PodLabels}.Label())
+ 		}
+ 		s.Workloads = append(s.Workloads, WorkloadSettings{
+-			Name: w.Name, Namespace: w.Namespace,
++			Name: w.Name, Namespace: w.Namespace, PodLabels: w.PodLabels,
+ 			PCSampling: w.PCSampling, Factor: w.Factor,
+ 			Window: durationPtr(w.Window), Gap: durationPtr(w.Gap),
+ 			RateLimit: w.RateLimit, GraphRateLimit: w.GraphRateLimit,
+@@ -404,7 +428,7 @@ func (s Settings) String() string {
+ 	}
+ 	for _, w := range s.Workloads {
+ 		f.Workloads = append(f.Workloads, workloadFile{
+-			Name: w.Name, Namespace: w.Namespace,
++			Name: w.Name, Namespace: w.Namespace, PodLabels: w.PodLabels,
+ 			PCSampling: w.PCSampling, Factor: w.Factor,
+ 			Window: filePtr(w.Window), Gap: filePtr(w.Gap),
+ 			RateLimit: w.RateLimit, GraphRateLimit: w.GraphRateLimit,
+diff --git a/parcagpu/control/settings_test.go b/parcagpu/control/settings_test.go
+index 15044abb..90fd5c3c 100644
+--- a/parcagpu/control/settings_test.go
++++ b/parcagpu/control/settings_test.go
+@@ -174,6 +174,10 @@ workloads:
+   - name: vllm
+     namespace: ml
+     window: 50ms
++  - pod_labels:
++      example.com/pc-sampling: "true"
++    pc_sampling: true
++    gap: 270ms
+   - name: batch
+     pc_sampling: false
+     kernel_stats: true
+@@ -187,12 +191,13 @@ workloads:
+ 		t.Fatal(err)
+ 	}
+ 	f20, f15, rl, w50, off, on := uint32(20), uint32(15), uint32(1000), 50*time.Millisecond, false, true
+-	bt, mr, hw := 100*time.Microsecond, 2*time.Second, uint32(32)
++	bt, mr, hw, g270 := 100*time.Microsecond, 2*time.Second, uint32(32), 270*time.Millisecond
+ 	want := base
+ 	want.Factor = f15
+ 	want.Workloads = []WorkloadSettings{
+ 		{Name: "vllm", Factor: &f20, RateLimit: &rl},
+ 		{Name: "vllm", Namespace: "ml", Window: &w50},
++		{PodLabels: map[string]string{"example.com/pc-sampling": "true"}, PCSampling: &on, Gap: &g270},
+ 		{Name: "batch", PCSampling: &off, KernelStats: &on, BlockingCalls: &on,
+ 			BlockingThreshold: &bt, MetadataRefresh: &mr, PCHWBufferMB: &hw},
+ 	}
+@@ -213,7 +218,13 @@ workloads:
+ 	if f := c.features; f != 0 {
+ 		t.Errorf("global features %b", f)
+ 	}
+-	if ps := c.workloads[2].settings; ps.features != featureKernelStats|featureBlockingCalls || ps.blockingThresholdUs != 100 ||
++	if w := c.workloads[2]; w.label != "{example.com/pc-sampling=true}" || w.settings.noPCSampling || w.settings.gapMs != 270 {
++		t.Errorf("pod label rule: %+v", w)
++	}
++	if l := (WorkloadSettings{Name: "vllm", Namespace: "ml", PodLabels: map[string]string{"b": "2", "a": "1"}}).Label(); l != "ml/vllm{a=1,b=2}" {
++		t.Errorf("label %q", l)
++	}
++	if ps := c.workloads[3].settings; ps.features != featureKernelStats|featureBlockingCalls || ps.blockingThresholdUs != 100 ||
+ 		ps.metadataRefreshMs != 2000 || ps.pcHWBufferMB != 32 {
+ 		t.Errorf("batch: %+v", ps)
+ 	}
+@@ -222,7 +233,11 @@ workloads:
+ 	}
+ 
+ 	for _, bad := range []string{
+-		"workloads:\n  - factor: 20\n",                                               // no name
++		"workloads:\n  - factor: 20\n",                                               // no name or pod labels
++		"workloads:\n  - namespace: x\n",                                             // namespace alone
++		"workloads:\n  - pod_labels: {}\n",                                           // no pod labels
++		"workloads:\n  - pod_labels: {\"\": a}\n",                                    // empty key
++		"workloads:\n  - pod_labels: {a: b}\n  - pod_labels: {a: b}\n",               // twice
+ 		"workloads:\n  - name: a\n  - name: a\n",                                     // twice
+ 		"workloads:\n  - name: a\n    factor: 4\n",                                   // out of range
+ 		"workloads:\n  - name: a\n    turn: 1s\n",                                    // global only
+diff --git a/reporter/metadata/workload.go b/reporter/metadata/workload.go
+index 32c31c9f..9511df0e 100644
+--- a/reporter/metadata/workload.go
++++ b/reporter/metadata/workload.go
+@@ -27,6 +27,8 @@ type Workload struct {
+ 	Name string
+ 	// Namespace is the pod's namespace.
+ 	Namespace string
++	// Labels are the pod's labels, shared with the cached pod: read only.
++	Labels map[string]string
+ }
+ 
+ // WorkloadProvider is a MetadataProvider that names a process's workload from
+@@ -58,7 +60,7 @@ const serviceNameAnnotation = "resource.opentelemetry.io/service.name"
+ // name of the pod's Deployment, ReplicaSet, StatefulSet, DaemonSet, CronJob
+ // or Job, the pod's name, and the container's name.
+ func podWorkload(pod *corev1.Pod, c *corev1.Container) Workload {
+-	w := Workload{Namespace: pod.Namespace}
++	w := Workload{Namespace: pod.Namespace, Labels: pod.Labels}
+ 	for _, v := range []string{
+ 		pod.Annotations[serviceNameAnnotation],
+ 		pod.Labels["app.kubernetes.io/instance"],
+diff --git a/reporter/metadata/workload_test.go b/reporter/metadata/workload_test.go
+index 969f83f9..8e29c72d 100644
+--- a/reporter/metadata/workload_test.go
++++ b/reporter/metadata/workload_test.go
+@@ -58,7 +58,7 @@ func TestPodWorkload(t *testing.T) {
+ 	} {
+ 		tc.meta.Namespace = "ml"
+ 		got := podWorkload(&corev1.Pod{ObjectMeta: tc.meta}, ctr)
+-		if got.Name != tc.want || got.Namespace != "ml" {
++		if got.Name != tc.want || got.Namespace != "ml" || len(got.Labels) != len(tc.meta.Labels) {
+ 			t.Errorf("%s: %+v, want %q in ml", tc.name, got, tc.want)
+ 		}
+ 	}
+-- 
+2.53.0
+

@@ -1,4 +1,4 @@
-# Checks every change: the patches apply to the pinned upstreams, the patched unit tests pass, and the Parca and parcagpu images build.
+# Checks every change: the patches apply to the pinned upstreams, the patched unit tests pass, and the Parca, parcagpu, and parca-agent images build.
 name: CI
 
 on:
@@ -105,3 +105,41 @@ jobs:
             grep -q RmProfilingAdminOnly /usr/lib/libparcagpucupti.so || { echo "::error::libparcagpucupti.so lacks the profiling access check"; exit 1; }
             echo "parcagpu image has the expected layout"
           '
+
+  parca-agent-unit-tests:
+    name: parca-agent Unit Tests
+    needs: [validate-patches]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Mise
+        uses: jdx/mise-action@v5
+        with:
+          cache: true
+      - name: Run Patched parca-agent Unit Tests
+        run: mise run test:parca-agent
+
+  parca-agent-image:
+    name: parca-agent Image Build
+    needs: [validate-patches]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Install Mise
+        uses: jdx/mise-action@v5
+        with:
+          cache: true
+      - name: Build the Patched parca-agent Image
+        run: mise run build:parca-agent
+      - name: Check the Image Runs the GPU Build
+        run: |
+          tag="$(mise env --json | jq -r .PARCA_AGENT_IMAGE_TAG)"
+          docker run --rm "local/parca-agent:$tag" --version | tee version.txt
+          grep -q "version ${tag#v} " version.txt || { echo "::error::parca-agent does not report version ${tag#v}"; exit 1; }
+          mise exec -- go version -m third_party/parca-agent/dist/linux-amd64/parca-agent | tee buildinfo.txt
+          grep -q 'tags=osusergo,netgo,gpumetrics,debugtracer' buildinfo.txt || { echo "::error::parca-agent lacks upstream's build tags"; exit 1; }
+          grep -q 'CGO_ENABLED=1' buildinfo.txt || { echo "::error::parca-agent is not a cgo build"; exit 1; }
+      - name: Cross-Build the arm64 Binary
+        run: mise exec -- build/parca-agent/binary.sh arm64
