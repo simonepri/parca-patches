@@ -19,7 +19,7 @@ PARCAGPU_IMAGE = "ghcr.io/simonepri/parcagpu"
 PARCAGPU_IMAGE_TAG = "{{env.PARCAGPU_UPSTREAM | truncate(length=7, end='')}}-p{{env.PARCAGPU_PATCH_VERSION}}"
 # renovate: datasource=github-releases depName=parca-dev/parca-agent
 PARCA_AGENT_UPSTREAM = "v0.52.0"
-PARCA_AGENT_PATCH_VERSION = "0.1.0"
+PARCA_AGENT_PATCH_VERSION = "0.2.0"
 PARCA_AGENT_IMAGE = "ghcr.io/simonepri/parca-agent"
 PARCA_AGENT_IMAGE_TAG = "{{env.PARCA_AGENT_UPSTREAM}}-p{{env.PARCA_AGENT_PATCH_VERSION}}"
 
