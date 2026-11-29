@@ -1,4 +1,4 @@
-# Pins the upstream Parca release and parcagpu commit, their patch versions, and the tools that patch, test, build, and publish the patched images.
+# Pins the upstream Parca and parca-agent releases and parcagpu commit, their patch versions, and the tools that patch, test, build, and publish the patched images.
 
 [tools]
 go = "1.26.8"
@@ -17,6 +17,11 @@ PARCAGPU_UPSTREAM = "ba7a41959637126653749335703db1b865008eae"
 PARCAGPU_PATCH_VERSION = "0.1.0"
 PARCAGPU_IMAGE = "ghcr.io/simonepri/parcagpu"
 PARCAGPU_IMAGE_TAG = "{{env.PARCAGPU_UPSTREAM | truncate(length=7, end='')}}-p{{env.PARCAGPU_PATCH_VERSION}}"
+# renovate: datasource=github-releases depName=parca-dev/parca-agent
+PARCA_AGENT_UPSTREAM = "v0.52.0"
+PARCA_AGENT_PATCH_VERSION = "0.1.0"
+PARCA_AGENT_IMAGE = "ghcr.io/simonepri/parca-agent"
+PARCA_AGENT_IMAGE_TAG = "{{env.PARCA_AGENT_UPSTREAM}}-p{{env.PARCA_AGENT_PATCH_VERSION}}"
 
 [tasks."patch:parca"]
 description = "Apply patches to third_party/parca"
@@ -26,9 +31,13 @@ run = "build/parca/patch.sh"
 description = "Apply patches to third_party/parcagpu"
 run = "build/parcagpu/patch.sh"
 
+[tasks."patch:parca-agent"]
+description = "Apply patches to third_party/parca-agent"
+run = "build/parca-agent/patch.sh"
+
 [tasks.patch]
 description = "Apply all patches to third_party upstreams"
-depends = ["patch:parca", "patch:parcagpu"]
+depends = ["patch:parca", "patch:parcagpu", "patch:parca-agent"]
 
 [tasks."build:parca"]
 description = "Build the patched Parca image for the local platform"
@@ -40,9 +49,14 @@ description = "Build the patched parcagpu image for the local platform"
 depends = ["patch:parcagpu"]
 run = "build/parcagpu/build.sh"
 
+[tasks."build:parca-agent"]
+description = "Build the patched parca-agent image for the local platform"
+depends = ["patch:parca-agent"]
+run = "build/parca-agent/build.sh"
+
 [tasks.build]
 description = "Build all patched images"
-depends = ["build:parca", "build:parcagpu"]
+depends = ["build:parca", "build:parcagpu", "build:parca-agent"]
 
 [tasks."publish:parca"]
 description = "Build and publish the patched multi-arch Parca image to GHCR"
@@ -54,9 +68,14 @@ description = "Build and publish the patched multi-arch parcagpu image to GHCR"
 depends = ["patch:parcagpu"]
 run = "build/parcagpu/publish.sh"
 
+[tasks."publish:parca-agent"]
+description = "Build and publish the patched multi-arch parca-agent image to GHCR"
+depends = ["patch:parca-agent"]
+run = "build/parca-agent/publish.sh"
+
 [tasks.publish]
 description = "Publish all patched images"
-depends = ["publish:parca", "publish:parcagpu"]
+depends = ["publish:parca", "publish:parcagpu", "publish:parca-agent"]
 
 [tasks."test:parca"]
 description = "Run the patched Parca unit tests for the packages the patches touch"
@@ -69,6 +88,12 @@ description = "Run the patched parcagpu unit tests that need no GPU (needs Docke
 depends = ["patch:parcagpu"]
 run = "build/parcagpu/test.sh"
 
+[tasks."test:parca-agent"]
+description = "Run the patched parca-agent unit tests for the packages the patches touch"
+dir = "third_party/parca-agent"
+depends = ["patch:parca-agent"]
+run = "go test -race ./parcagpu/control/... ./reporter/metadata/..."
+
 [tasks.test]
 description = "Run all patched unit tests"
-depends = ["test:parca", "test:parcagpu"]
+depends = ["test:parca", "test:parcagpu", "test:parca-agent"]
