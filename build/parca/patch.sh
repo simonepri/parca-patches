@@ -19,7 +19,7 @@ shopt -s nullglob
 patches=("$PATCH_DIR"/*.patch)
 shopt -u nullglob
 
-want=$( (printf "%s\n" "$UPSTREAM"; cat ${patches[@]+"${patches[@]}"}) | git hash-object --stdin)
+want=$( (printf "%s\n" "$UPSTREAM"; if [ ${#patches[@]} -gt 0 ]; then cat "${patches[@]}"; fi) | git hash-object --stdin)
 
 if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then
   echo "Patches already applied to third_party/parca"

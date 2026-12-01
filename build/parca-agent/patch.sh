@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Clone the pinned upstream parca-agent release into third_party/parca-agent and apply patches/parca-agent on top of it.
+# Clone the pinned upstream parca-agent main commit into third_party/parca-agent and apply patches/parca-agent on top of it.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -10,7 +10,9 @@ PATCH_DIR="$ROOT/patches/parca-agent"
 if [ ! -d "$TARGET/.git" ]; then
   mkdir -p "$ROOT/third_party"
   echo "Cloning parca-agent $UPSTREAM..."
-  git -c advice.detachedHead=false clone --depth 1 --branch "$UPSTREAM" https://github.com/parca-dev/parca-agent.git "$TARGET"
+  git init -q "$TARGET"
+  git -C "$TARGET" fetch -q --depth 1 https://github.com/parca-dev/parca-agent.git "$UPSTREAM"
+  git -C "$TARGET" -c advice.detachedHead=false checkout -q FETCH_HEAD
 fi
 
 cd "$TARGET"
@@ -19,7 +21,7 @@ shopt -s nullglob
 patches=("$PATCH_DIR"/*.patch)
 shopt -u nullglob
 
-want=$( (printf "%s\n" "$UPSTREAM"; cat ${patches[@]+"${patches[@]}"}) | git hash-object --stdin)
+want=$( (printf "%s\n" "$UPSTREAM"; if [ ${#patches[@]} -gt 0 ]; then cat "${patches[@]}"; fi) | git hash-object --stdin)
 
 if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then
   echo "Patches already applied to third_party/parca-agent"
