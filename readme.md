@@ -5,8 +5,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](license)
 <!-- renovate: datasource=github-releases depName=parca-dev/parca -->
 [![Tested on Parca](https://img.shields.io/badge/tested%20on%20parca-v0.30.0-blue)](https://github.com/parca-dev/parca/releases/tag/v0.30.0)
-<!-- renovate: datasource=github-releases depName=parca-dev/parca-agent -->
-[![Tested on parca-agent](https://img.shields.io/badge/tested%20on%20parca--agent-v0.52.0-blue)](https://github.com/parca-dev/parca-agent/releases/tag/v0.52.0)
+[![Tested on parca-agent](https://img.shields.io/badge/tested%20on%20parca--agent-main%2084bca8b-blue)](https://github.com/parca-dev/parca-agent/commit/84bca8b8abf339f0c0dc8a89754be3c5d71f35ec)
 
 [Parca](https://github.com/parca-dev/parca) server and [parca-agent](https://github.com/parca-dev/parca-agent) images with upstream fixes applied as patches, for running Parca with its ClickHouse storage backend and profiling GPUs with parca-agent before those fixes ship upstream.
 
@@ -26,16 +25,14 @@ Every patch is the diff of an open upstream pull request, unchanged and credited
 
 ### parca-agent
 
-| Patch | Upstream | Fixes |
-| --- | --- | --- |
-| [`0001`](patches/parca-agent/0001-feat-match-gpu-control-workload-rules-by-pod-labels-to-let-jobs-opt-into-settings.patch) | [parca-dev/parca-agent#3294](https://github.com/parca-dev/parca-agent/pull/3294) | GPU control workload rules in `--gpu-control-file` match a process only by its exact `service.name`, so a job cannot opt into settings from its own manifest; rules can now also match `pod_labels` |
+No patches: the image builds a pinned upstream `main` commit, because upstream publishes images only for releases and the fixes we need (such as [parca-dev/parca-agent#3294](https://github.com/parca-dev/parca-agent/pull/3294)) are merged but not yet released. Once a release includes them, deployments can switch to upstream's image.
 
 ## Images
 
 
 Releases publish `ghcr.io/simonepri/parca:<upstream>-p<patch version>` for `linux/amd64` and `linux/arm64`, for example `ghcr.io/simonepri/parca:v0.30.0-p0.1.0`. The image runs `/parca` as user `nobody`, with the same layout as the upstream `ghcr.io/parca-dev/parca` image, so it replaces it without other changes. Pin it by digest.
 
-Releases publish `ghcr.io/simonepri/parca-agent:<upstream>-p<patch version>` for `linux/amd64` and `linux/arm64`, for example `ghcr.io/simonepri/parca-agent:v0.52.0-p0.1.0`. It is built like the upstream `ghcr.io/parca-dev/parca-agent` image: the same goreleaser-cross toolchain compiles the BPF probes and the dynamically linked GPU metrics build of `/parca-agent`, which upstream's own Dockerfile then packages on the same base image, so it replaces it without other changes. Pin it by digest.
+Releases publish `ghcr.io/simonepri/parca-agent:<upstream commit>-p<patch version>` for `linux/amd64` and `linux/arm64`, where the upstream commit is the first 7 characters of the pinned `parca-dev/parca-agent` `main` commit, for example `ghcr.io/simonepri/parca-agent:84bca8b-p0.2.0`. It is built like the upstream `ghcr.io/parca-dev/parca-agent` image: the same goreleaser-cross toolchain compiles the BPF probes and the dynamically linked GPU metrics build of `/parca-agent`, which upstream's own Dockerfile then packages on the same base image, so it replaces it without other changes. Pin it by digest.
 
 ## Development
 
@@ -49,7 +46,7 @@ mise run build   # build the images for the local platform (needs Docker)
 
 Each task also runs for one upstream, such as `mise run build:parca-agent`. To change a patch, delete `third_party/<upstream>`, run `mise run patch`, edit the code, and regenerate the patch with `git format-patch` from a commit on top of the pinned upstream.
 
-Renovate proposes new Parca and parca-agent releases by updating `PARCA_UPSTREAM` and `PARCA_AGENT_UPSTREAM` in `mise.toml`.
+Renovate proposes new Parca releases and new parca-agent `main` commits by updating `PARCA_UPSTREAM` and `PARCA_AGENT_UPSTREAM` in `mise.toml`.
 
 ## Releases
 

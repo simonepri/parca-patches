@@ -12,11 +12,11 @@ PARCA_UPSTREAM = "v0.30.0"
 PARCA_PATCH_VERSION = "0.2.1"
 PARCA_IMAGE = "ghcr.io/simonepri/parca"
 PARCA_IMAGE_TAG = "{{env.PARCA_UPSTREAM}}-p{{env.PARCA_PATCH_VERSION}}"
-# renovate: datasource=github-releases depName=parca-dev/parca-agent
-PARCA_AGENT_UPSTREAM = "v0.52.0"
+# renovate: datasource=git-refs depName=parca-dev/parca-agent branch=main
+PARCA_AGENT_UPSTREAM = "84bca8b8abf339f0c0dc8a89754be3c5d71f35ec"
 PARCA_AGENT_PATCH_VERSION = "0.1.0"
 PARCA_AGENT_IMAGE = "ghcr.io/simonepri/parca-agent"
-PARCA_AGENT_IMAGE_TAG = "{{env.PARCA_AGENT_UPSTREAM}}-p{{env.PARCA_AGENT_PATCH_VERSION}}"
+PARCA_AGENT_IMAGE_TAG = "{{env.PARCA_AGENT_UPSTREAM | truncate(length=7, end='')}}-p{{env.PARCA_AGENT_PATCH_VERSION}}"
 
 [tasks."patch:parca"]
 description = "Apply patches to third_party/parca"

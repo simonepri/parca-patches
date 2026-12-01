@@ -3,7 +3,7 @@
 ## Context
 
 - **Governs patch development for the Parca server and parca-agent**: this document defines the patch engineering standards, release conventions, and verification workflow for the `parca-patches` repository.
-- **Pinned upstream versions**: Parca `v0.30.0`, set by `PARCA_UPSTREAM` in `mise.toml` and parca-agent `v0.52.0`, set by `PARCA_AGENT_UPSTREAM`.
+- **Pinned upstream versions**: Parca `v0.30.0`, set by `PARCA_UPSTREAM` in `mise.toml` and parca-agent `main` at commit `84bca8b`, set by `PARCA_AGENT_UPSTREAM` as a full commit SHA.
 
 # Security & Confidentiality
 
@@ -17,7 +17,7 @@
 ## Principles
 
 - **Carry only patches that have an upstream pull request**: every patch is the diff of an open pull request against `parca-dev/parca` or `parca-dev/parca-agent`, exported with `git format-patch` and otherwise unchanged; open the upstream pull request first, then add the patch.
-- **Delete a patch once upstream ships it**: when Renovate bumps `PARCA_UPSTREAM` or `PARCA_AGENT_UPSTREAM` to a release that contains a patch, delete that patch in the same change.
+- **Delete a patch once upstream ships it**: when Renovate bumps `PARCA_UPSTREAM` to a release, or `PARCA_AGENT_UPSTREAM` to a `main` commit, that contains a patch, delete that patch in the same change.
 - **Structure patches as atomic, independent units**: each patch fixes one problem and applies cleanly on the pinned upstream, alone and in sequence.
 - **Order bug fixes strictly before features**: patches are numbered so that `000X-fix-...` precede `000X-feat-...`.
 
