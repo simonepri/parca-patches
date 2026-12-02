@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
-  "last-release-sha": "47b5eccce705e96e8ff13cf9f1031fd66f32c550",
+  "last-release-sha": "a974093e4e3949ddc111d52b1fce8b6c7494d46d",
   "packages": {
     "patches/parca": {
       "component": "parca",
@@ -13,6 +13,20 @@
           "type": "toml",
           "path": "/mise.toml",
           "jsonpath": "$.env.PARCA_PATCH_VERSION"
+        }
+      ]
+    },
+    "patches/parcagpu": {
+      "component": "parcagpu",
+      "release-type": "simple",
+      "skip-changelog": true,
+      "bump-minor-pre-major": true,
+      "initial-version": "0.1.0",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "/mise.toml",
+          "jsonpath": "$.env.PARCAGPU_PATCH_VERSION"
         }
       ]
     },

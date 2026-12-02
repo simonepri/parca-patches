@@ -2,8 +2,9 @@
 
 ## Context
 
-- **Governs patch development for the Parca server and parca-agent**: this document defines the patch engineering standards, release conventions, and verification workflow for the `parca-patches` repository.
-- **Pinned upstream versions**: Parca `v0.30.0`, set by `PARCA_UPSTREAM` in `mise.toml` and parca-agent `main` at commit `84bca8b`, set by `PARCA_AGENT_UPSTREAM` as a full commit SHA.
+- **Governs patch development for the Parca server, parca-agent, and parcagpu**: this document defines the patch engineering standards, release conventions, and verification workflow for the `parca-patches` repository.
+- **Pinned upstream versions**: Parca `v0.30.0`, set by `PARCA_UPSTREAM` in `mise.toml`, parca-agent `main` at commit `84bca8b`, set by `PARCA_AGENT_UPSTREAM` as a full commit SHA, and parcagpu at commit `41d37f9`, the head of the open pull request parca-dev/parcagpu#66, set by `PARCAGPU_UPSTREAM` as a full commit SHA.
+- **Move parcagpu to upstream `main` once parca-dev/parcagpu#66 merges**: `PARCAGPU_UPSTREAM` follows that pull request's head rather than `main`, so Renovate does not track it; when the pull request merges, set it to the `main` commit that contains it and add a `datasource=git-refs` Renovate comment so it tracks `main` like parca-agent.
 
 # Security & Confidentiality
 
@@ -16,7 +17,7 @@
 
 ## Principles
 
-- **Carry only patches that have an upstream pull request**: every patch is the diff of an open pull request against `parca-dev/parca` or `parca-dev/parca-agent`, exported with `git format-patch` and otherwise unchanged; open the upstream pull request first, then add the patch.
+- **Carry only patches that have an upstream pull request**: every patch is the diff of an open pull request against `parca-dev/parca` or `parca-dev/parca-agent`, exported with `git format-patch` and otherwise unchanged; open the upstream pull request first, then add the patch. A component with no other patches may instead pin the pull request's head commit, as parcagpu does.
 - **Delete a patch once upstream ships it**: when Renovate bumps `PARCA_UPSTREAM` to a release, or `PARCA_AGENT_UPSTREAM` to a `main` commit, that contains a patch, delete that patch in the same change.
 - **Structure patches as atomic, independent units**: each patch fixes one problem and applies cleanly on the pinned upstream, alone and in sequence.
 - **Order bug fixes strictly before features**: patches are numbered so that `000X-fix-...` precede `000X-feat-...`.
@@ -24,7 +25,7 @@
 ## Decisions
 
 - **Name patches after the fix**: `<number>-<type>-<what it changes>-to-<what it stops or enables>.patch`, in lowercase words.
-- **Keep the images drop-in replacements for upstream**: the Parca image keeps upstream's layout (`/parca`, `/parca.yaml`, `/data`, user `nobody`), and the parca-agent image packages a binary built like upstream's goreleaser GPU build with upstream's own Dockerfile, so deployments switch between the upstream and patched images by changing only the image reference.
+- **Keep the images drop-in replacements for upstream**: the Parca image keeps upstream's layout (`/parca`, `/parca.yaml`, `/data`, user `nobody`), the parcagpu image is built from the `runtime` stage of upstream's own Dockerfile, and the parca-agent image packages a binary built like upstream's goreleaser GPU build with upstream's own Dockerfile, so deployments switch between the upstream and patched images by changing only the image reference.
 
 # Releases
 
