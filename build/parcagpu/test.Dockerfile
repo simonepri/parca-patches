@@ -9,4 +9,4 @@ COPY --from=cuda-headers /usr/local/cuda /usr/local/cuda
 WORKDIR /src
 COPY . .
 # The gate test runs setarch, whose personality call the build sandbox's seccomp profile denies; upstream CI runs it on the host.
-RUN make PARCAGPU_VERSION=test CTEST_ARGS="-E '^gate$'" test
+RUN make PARCAGPU_VERSION=test CTEST_ARGS='-E ^gate$$' test
