@@ -5,6 +5,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE="${PARCA_AGENT_IMAGE:?PARCA_AGENT_IMAGE is not set; run through mise}"
 TAG="${PARCA_AGENT_IMAGE_TAG:?PARCA_AGENT_IMAGE_TAG is not set; run through mise}"
+
+if docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+  echo "$IMAGE:$TAG is already published; skipping."
+  exit 0
+fi
 SRC="$ROOT/third_party/parca-agent"
 
 # Upstream's Dockerfile copies a prebuilt binary from its build context, so,

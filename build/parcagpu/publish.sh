@@ -6,6 +6,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE="${PARCAGPU_IMAGE:?PARCAGPU_IMAGE is not set; run through mise}"
 TAG="${PARCAGPU_IMAGE_TAG:?PARCAGPU_IMAGE_TAG is not set; run through mise}"
 
+if docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+  echo "$IMAGE:$TAG is already published; skipping."
+  exit 0
+fi
+
 echo "Publishing parcagpu image $IMAGE:$TAG..."
 docker buildx build --platform linux/amd64,linux/arm64 \
   -f "$ROOT/third_party/parcagpu/Dockerfile" \

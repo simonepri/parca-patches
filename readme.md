@@ -57,4 +57,4 @@ Renovate proposes new Parca releases and new parca-agent and parcagpu `main` com
 
 ## Releases
 
-[release-please](https://github.com/googleapis/release-please) opens a release pull request when commits change `patches/parca`, `patches/parcagpu`, or `patches/parca-agent`. Merging it tags `parca-v<version>`, `parcagpu-v<version>`, or `parca-agent-v<version>`, updates `PARCA_PATCH_VERSION`, `PARCAGPU_PATCH_VERSION`, or `PARCA_AGENT_PATCH_VERSION` in `mise.toml`, and publishes that image.
+[release-please](https://github.com/googleapis/release-please) opens a release pull request when commits change `patches/parca`, `patches/parcagpu`, or `patches/parca-agent`. Merging it tags `parca-v<version>`, `parcagpu-v<version>`, or `parca-agent-v<version>` and updates `PARCA_PATCH_VERSION`, `PARCAGPU_PATCH_VERSION`, or `PARCA_AGENT_PATCH_VERSION` in `mise.toml`. Every push to `main` publishes each image whose tag is not in GHCR yet, so a new upstream pin publishes its image without a release, and an existing tag is never overwritten.

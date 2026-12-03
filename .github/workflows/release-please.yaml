@@ -1,4 +1,4 @@
-# Opens release PRs for patch changes and, when a release is created, publishes the matching patched multi-arch image (Parca, parcagpu, or parca-agent) to GHCR.
+# Opens release PRs for patch changes and publishes each patched multi-arch image (Parca, parcagpu, parca-agent) to GHCR whose tag is not there yet.
 name: Release Please
 
 on:
@@ -28,7 +28,7 @@ jobs:
 
   publish-parca:
     needs: [release-please]
-    if: ${{ always() && (needs.release-please.outputs.parca_release_created == 'true' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -59,7 +59,7 @@ jobs:
 
   publish-parcagpu:
     needs: [release-please]
-    if: ${{ always() && (needs.release-please.outputs.parcagpu_release_created == 'true' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -90,7 +90,7 @@ jobs:
 
   publish-parca-agent:
     needs: [release-please]
-    if: ${{ always() && (needs.release-please.outputs.parca_agent_release_created == 'true' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
