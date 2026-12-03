@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](license)
 <!-- renovate: datasource=github-releases depName=parca-dev/parca -->
 [![Tested on Parca](https://img.shields.io/badge/tested%20on%20parca-v0.30.0-blue)](https://github.com/parca-dev/parca/releases/tag/v0.30.0)
-[![Tested on parcagpu](https://img.shields.io/badge/tested%20on%20parcagpu-PR%2066%2041d37f9-blue)](https://github.com/parca-dev/parcagpu/pull/66)
+[![Tested on parcagpu](https://img.shields.io/badge/tested%20on%20parcagpu-main%20e3072ab-blue)](https://github.com/parca-dev/parcagpu/commit/e3072ab07a9da3e2201665d6f8eb9c352e46b1ec)
 [![Tested on parca-agent](https://img.shields.io/badge/tested%20on%20parca--agent-main%2084bca8b-blue)](https://github.com/parca-dev/parca-agent/commit/84bca8b8abf339f0c0dc8a89754be3c5d71f35ec)
 
 [Parca](https://github.com/parca-dev/parca) server, [parca-agent](https://github.com/parca-dev/parca-agent), and [parcagpu](https://github.com/parca-dev/parcagpu) images with upstream fixes applied as patches, for running Parca with its ClickHouse storage backend and profiling GPUs with parca-agent and parcagpu before those fixes ship upstream.
@@ -26,7 +26,7 @@ Every patch is the diff of an open upstream pull request, unchanged and credited
 
 ### parcagpu
 
-No patches: the image builds commit `41d37f9`, the head of [parca-dev/parcagpu#66](https://github.com/parca-dev/parcagpu/pull/66), which keeps CUPTI's activity flush period while kernel activity is on, so CUDA graph launches stop slowing down the longer a process runs. Once the pull request merges, the pin moves to upstream `main`, and deployments can then switch to upstream's image.
+No patches: the image builds a pinned upstream `main` commit, which includes [parca-dev/parcagpu#66](https://github.com/parca-dev/parcagpu/pull/66), so CUPTI keeps its activity flush period while kernel activity is on and CUDA graph launches stop slowing down the longer a process runs. Upstream publishes images for `main` commits too, so deployments can switch to upstream's image; this one stays so the next patch can ship without waiting on upstream.
 
 ### parca-agent
 
@@ -53,7 +53,7 @@ mise run build   # build the images for the local platform (needs Docker)
 
 Each task also runs for one upstream, such as `mise run build:parca-agent`. To change a patch, delete `third_party/<upstream>`, run `mise run patch`, edit the code, and regenerate the patch with `git format-patch` from a commit on top of the pinned upstream.
 
-Renovate proposes new Parca releases and new parca-agent `main` commits by updating `PARCA_UPSTREAM` and `PARCA_AGENT_UPSTREAM` in `mise.toml`. `PARCAGPU_UPSTREAM` follows parca-dev/parcagpu#66 by hand until it merges.
+Renovate proposes new Parca releases and new parca-agent and parcagpu `main` commits by updating `PARCA_UPSTREAM`, `PARCA_AGENT_UPSTREAM`, and `PARCAGPU_UPSTREAM` in `mise.toml`.
 
 ## Releases
 

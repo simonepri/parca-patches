@@ -12,8 +12,8 @@ PARCA_UPSTREAM = "v0.30.0"
 PARCA_PATCH_VERSION = "0.2.1"
 PARCA_IMAGE = "ghcr.io/simonepri/parca"
 PARCA_IMAGE_TAG = "{{env.PARCA_UPSTREAM}}-p{{env.PARCA_PATCH_VERSION}}"
-# Head of parca-dev/parcagpu#66, fetched by SHA from parca-dev/parcagpu through the pull request ref; move to upstream main once it merges.
-PARCAGPU_UPSTREAM = "41d37f9f12dde34af49866d5b3abc1e912deea38"
+# renovate: datasource=git-refs depName=parca-dev/parcagpu branch=main
+PARCAGPU_UPSTREAM = "e3072ab07a9da3e2201665d6f8eb9c352e46b1ec"
 PARCAGPU_PATCH_VERSION = "0.2.0"
 PARCAGPU_IMAGE = "ghcr.io/simonepri/parcagpu"
 PARCAGPU_IMAGE_TAG = "{{env.PARCAGPU_UPSTREAM | truncate(length=7, end='')}}-p{{env.PARCAGPU_PATCH_VERSION}}"

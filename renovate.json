@@ -40,7 +40,8 @@
       "description": "Use unscoped feat commit type for upstream updates",
       "matchPackageNames": [
         "parca-dev/parca",
-        "parca-dev/parca-agent"
+        "parca-dev/parca-agent",
+        "parca-dev/parcagpu"
       ],
       "semanticCommitType": "feat",
       "semanticCommitScope": null
