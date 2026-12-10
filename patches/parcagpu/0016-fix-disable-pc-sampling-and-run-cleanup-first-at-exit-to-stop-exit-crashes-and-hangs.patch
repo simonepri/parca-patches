@@ -1,0 +1,365 @@
+From 137790c53a48d239aaa178a55a402c4d9a56326f Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:51:22 +0000
+Subject: [PATCH] fix: disable PC sampling and run cleanup first at exit
+
+With PC sampling on, processes that exit while other threads launch
+kernels crash or hang at exit. The first PC sampling setup, at a launch,
+makes CUPTI call NVPW_CUDA_LoadDriver, which registers exit handlers
+that tear libnvperf_host down. Registered after cleanup(), they ran
+before it, while launches still reached libnvperf_host through CUPTI,
+or while that setup was still running, and those threads died with
+SIGSEGV. And while a PC sampling window is open on a context, CUPTI
+handles its launches in libnvperf_host holding the driver lock, so the
+flush in cleanup() can wait for that lock forever. With PC sampling
+forced on, 61 of 500 exits failed (38 SIGSEGV, 23 hangs); none did
+with _exit().
+
+Register the exit cleanup again after the first PC sampling setup, so
+that it runs before libnvperf_host's handlers. The thread that
+initialized CUDA, which exit() runs the thread_local destructors of
+before any exit handler, waits on its way out for a setup in progress
+to finish, so that it registers cleanup after them too. In cleanup(),
+before callbacks stop, open no more windows, as the start of a stream
+capture does, wait (bounded) for the open ones to close and for setups
+in progress to finish, then drain and disable PC sampling on every
+context with the gate closed.
+
+The loader-lock test no longer rejects every thread_local with a
+destructor: that wait is one, registered at initialization, whose
+dlopen calls take the loader's lock anyway. Its dynamic check still
+fails on any registration from a callback.
+---
+ CMakeLists.txt           |  1 +
+ src/cupti.cpp            | 76 ++++++++++++++++++++++++++++++++++------
+ src/pc_sampling.cpp      | 26 ++++++++++++++
+ src/pc_sampling.h        | 10 ++++++
+ src/thread_exit_wait.cpp | 40 +++++++++++++++++++++
+ src/thread_exit_wait.h   | 23 ++++++++++++
+ test/test-loader-lock.sh | 16 ++++-----
+ 7 files changed, 171 insertions(+), 21 deletions(-)
+ create mode 100644 src/thread_exit_wait.cpp
+ create mode 100644 src/thread_exit_wait.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 31377c4..85f4758 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -130,6 +130,7 @@ add_library(parcagpucupti SHARED
+     src/log.cpp
+     src/nvtx_collector.cpp
+     src/nvtx_injection.cpp
++    src/thread_exit_wait.cpp
+     src/version.cpp
+     ${PROTON_SOURCES}
+ )
+diff --git a/src/cupti.cpp b/src/cupti.cpp
+index 5be073c..949f18d 100644
+--- a/src/cupti.cpp
++++ b/src/cupti.cpp
+@@ -37,6 +37,7 @@
+ #include "parcagpu_ctl.h"
+ #include "pc_gate.h"
+ #include "pc_sampling.h"
++#include "thread_exit_wait.h"
+ #include "token_bucket.h"
+ #include "version.h"
+ 
+@@ -346,6 +347,14 @@ static void waitForCallbacks() {
+   }
+ }
+ 
++// If the process exits while another thread sets PC sampling up for the
++// first time, the libnvperf_host exit handlers that setup registered so far
++// run before exitCleanup and tear it down under that thread. The thread that
++// initialized CUDA, usually the one that exits, waits for it on its way out
++// (waitOnThreadExit), so the setup finishes and registers exitCleanup after
++// them.
++static bool pcSetupBusy() { return g_pcTransitions.load() > 0; }
++
+ // Callback work that only needs to happen now and then: re-emitting metadata
+ // (stall reasons, cubins, GPU config, devices) to a consumer that attached,
+ // or as a periodic refresh; logging a kernel_stats state change; replaying
+@@ -931,6 +940,18 @@ static void loadNvperf() {
+   }
+ }
+ 
++// The exit handler: CuptiProfiler::cleanup().
++static void exitCleanup();
++
++// Whether exitCleanup was registered again after the first PC sampling
++// setup. That setup makes CUPTI call NVPW_CUDA_LoadDriver, which registers
++// exit handlers that tear libnvperf_host down. Exit handlers run in reverse
++// order of registration, so those ran before cleanup(), registered at
++// initialization, while application threads still launched kernels into
++// libnvperf_host through CUPTI. Registered again after it, cleanup() runs
++// first.
++static std::atomic<bool> g_cleanupAfterNvperf{false};
++
+ // Simplified profiler using Proton's patterns
+ class CuptiProfiler : public proton::Singleton<CuptiProfiler> {
+ public:
+@@ -1108,12 +1129,38 @@ public:
+     if (getpid() != initPid)
+       return;
+ 
+-    // From here on callbacks only keep the gate balanced and return.
+-    g_shuttingDown.store(true, std::memory_order_release);
+     PLOG_DEBUG(kLogComponent, "Cleanup started");
+ 
+     parcagpu::agentCtlShutdown();
+ 
++    // Open no more PC sampling windows, as during a stream capture, let the
++    // open ones close, then disable PC sampling. While a window is open,
++    // CUPTI serializes launches on its context in libnvperf_host, holding
++    // the driver lock; with callbacks no longer draining or closing it, the
++    // flush below could wait for that lock forever. A window closes at its
++    // owner's next launch EXIT, or when a waiting call finds it overdue: its
++    // launches can take hundreds of ms (the first in a process), longer than
++    // a gate close from here waits, so wait for that, for a bounded time.
++    if (pcSamplingReady()) {
++      g_streamCaptures.fetch_add(1);
++      InternalScope internal;
++      const uint64_t start = nowNs();
++      while (!pcSampling.samplingContextsNow().empty() ||
++             g_pcTransitions.load() > 0 || !pcSampling.shutdown()) {
++        if (nowNs() - start >= kCleanupWaitNs) {
++          PLOG_WARN(0, kLogComponent,
++                    "cleanup: PC sampling not disabled after %llu ms",
++                    (unsigned long long)(kCleanupWaitNs / 1'000'000ULL));
++          break;
++        }
++        struct timespec ts = {0, 1'000'000};
++        nanosleep(&ts, nullptr);
++      }
++    }
++
++    // From here on callbacks only keep the gate balanced and return.
++    g_shuttingDown.store(true, std::memory_order_release);
++
+     // PC sampling data is drained in finalize() during CONTEXT_DESTROY_STARTING
+     // when the CUDA context is still valid. By the time cleanup() runs, the
+     // context may already be dead, so we don't drain here.
+@@ -1846,6 +1893,10 @@ private:
+                                             cfg.active ? cfg.factor : 0,
+                                             cfg.active ? cfg.hwBufferMB : 0,
+                                             agentCtlGeneration(), cfg.active);
++                if (!g_cleanupAfterNvperf.load(std::memory_order_relaxed) &&
++                    profiler.pcSampling.setUp(cbdata->context) &&
++                    !g_cleanupAfterNvperf.exchange(true))
++                  atexit(exitCleanup);
+                 // Under the agent, its window and gap set the duty cycle (per
+                 // context, in start()); else the dice roll, steered by the
+                 // rate controller.
+@@ -2032,6 +2083,16 @@ private:
+   }
+ };
+ 
++static void exitCleanup() {
++  try {
++    CuptiProfiler::instance().cleanup();
++  } catch (const std::exception &e) {
++    PLOG_ERROR(0, kLogComponent, "cleanup caught: %s", e.what());
++  } catch (...) {
++    PLOG_ERROR(0, kLogComponent, "cleanup caught an unknown exception");
++  }
++}
++
+ } // namespace parcagpu
+ 
+ // CUPTI initialization function required for CUDA_INJECTION64_PATH.
+@@ -2045,15 +2106,8 @@ extern "C" int InitializeInjection(void) {
+       parcagpu::log::startPoller(); // replay the failure to a late agent
+       return 0; // Return 0 on failure, but don't break injection
+     }
+-    atexit([]() {
+-      try {
+-        parcagpu::CuptiProfiler::instance().cleanup();
+-      } catch (const std::exception &e) {
+-        PLOG_ERROR(0, kLogComponent, "cleanup caught: %s", e.what());
+-      } catch (...) {
+-        PLOG_ERROR(0, kLogComponent, "cleanup caught an unknown exception");
+-      }
+-    });
++    atexit(parcagpu::exitCleanup);
++    parcagpu::waitOnThreadExit(parcagpu::pcSetupBusy, parcagpu::kCleanupWaitNs);
+     return 1;
+   } catch (const std::exception &e) {
+     PLOG_ERROR(0, kLogComponent,
+diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
+index b416223..766f449 100644
+--- a/src/pc_sampling.cpp
++++ b/src/pc_sampling.cpp
+@@ -1363,6 +1363,32 @@ bool PCSampling::finalize(CUcontext context) {
+   return true;
+ }
+ 
++bool PCSampling::shutdown() {
++  std::vector<CUcontext> enabled;
++  {
++    std::lock_guard<std::mutex> lock(contextMutex);
++    for (auto id : initializedContextIds)
++      if (auto cd = contextIdToConfigureData.find(id))
++        enabled.push_back(cd->get().context);
++  }
++  if (enabled.empty())
++    return true;
++  gate::Closed gate(gate::kCloseTimeoutNs, /*backoff=*/false);
++  if (!gate.ok())
++    return false;
++  bool all = true;
++  for (CUcontext ctx : enabled) {
++    bool pushed = agentCtlPushContext(ctx);
++    bool done = idleForDisable(ctx) && finalize(ctx);
++    if (pushed)
++      agentCtlPopContext();
++    all = all && done;
++    PLOG_DEBUG(kLogComponent, "PC sampling %s on ctx=%p (exit)",
++               done ? "disabled" : "not disabled", ctx);
++  }
++  return all;
++}
++
+ // CUPTI kernel activity (CONCURRENT_KERNEL) while a context has PC sampling
+ // enabled costs vLLM and SGLang 50-75% of their throughput for the first ~15
+ // minutes, and still several percent after that: CUPTI's activity worker
+diff --git a/src/pc_sampling.h b/src/pc_sampling.h
+index 1120963..6db4a18 100644
+--- a/src/pc_sampling.h
++++ b/src/pc_sampling.h
+@@ -145,6 +145,11 @@ public:
+   // for ConfigureData::initialize) changed. Skipped while it samples.
+   void prepare(CUcontext context, uint32_t factor, uint32_t hwBufferMB,
+                uint64_t gen, bool agent);
++  // Whether `context` went through PC sampling setup (successful or not).
++  bool setUp(CUcontext context) {
++    uint32_t contextId;
++    return cachedContextId(context, &contextId);
++  }
+ 
+   // Applies an agent configuration change: commit() under the sampling lock,
+   // then stops (and drains) every context it no longer allows, and disables
+@@ -180,6 +185,11 @@ public:
+   // Stops, drains and disables PC sampling on `context`. False if the gate
+   // didn't close; nothing was done then.
+   bool finalize(CUcontext context);
++  // At exit: stops, drains and disables PC sampling on every context set up
++  // for it, with the gate closed and a bounded wait for each to go idle, so
++  // that CUPTI no longer handles launches in libnvperf_host. False if that
++  // was not done for all of them.
++  bool shutdown();
+   void loadModule(const char *cubin, size_t cubinSize,
+                   const std::string &path = "");
+   void unloadModule(const char *cubin, size_t cubinSize);
+diff --git a/src/thread_exit_wait.cpp b/src/thread_exit_wait.cpp
+new file mode 100644
+index 0000000..a1ccb14
+--- /dev/null
++++ b/src/thread_exit_wait.cpp
+@@ -0,0 +1,40 @@
++// Copyright 2026 The Parca Authors
++// SPDX-License-Identifier: Apache-2.0
++
++#include "thread_exit_wait.h"
++
++#include <time.h>
++
++namespace parcagpu {
++namespace {
++
++uint64_t nowNs() {
++  struct timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++
++struct ExitWait {
++  bool (*busy)() = nullptr;
++  uint64_t timeoutNs = 0;
++  ~ExitWait() {
++    if (!busy)
++      return;
++    const uint64_t start = nowNs();
++    while (busy() && nowNs() - start < timeoutNs) {
++      struct timespec ts = {0, 1'000'000};
++      nanosleep(&ts, nullptr);
++    }
++  }
++};
++
++thread_local ExitWait t_exitWait;
++
++} // namespace
++
++void waitOnThreadExit(bool (*busy)(), uint64_t timeoutNs) {
++  t_exitWait.busy = busy;
++  t_exitWait.timeoutNs = timeoutNs;
++}
++
++} // namespace parcagpu
+diff --git a/src/thread_exit_wait.h b/src/thread_exit_wait.h
+new file mode 100644
+index 0000000..a79a715
+--- /dev/null
++++ b/src/thread_exit_wait.h
+@@ -0,0 +1,23 @@
++// Copyright 2026 The Parca Authors
++// SPDX-License-Identifier: Apache-2.0
++//
++// A wait that runs when the calling thread exits, and when it calls exit()
++// before any exit handler, until a condition clears or a timeout passes.
++#ifndef PARCAGPU_THREAD_EXIT_WAIT_H_
++#define PARCAGPU_THREAD_EXIT_WAIT_H_
++
++#include <cstdint>
++
++namespace parcagpu {
++
++// When the calling thread exits, or calls exit() (which runs the thread's
++// thread_local destructors before any exit handler), waits while `busy()`
++// is true, at most `timeoutNs`. Registering takes the dynamic loader's lock:
++// call it at initialization, never on a callback path. It lives in its own
++// file because a thread_local with a destructor registers on the first use
++// of any thread_local in its file that needs dynamic initialization.
++void waitOnThreadExit(bool (*busy)(), uint64_t timeoutNs);
++
++} // namespace parcagpu
++
++#endif // PARCAGPU_THREAD_EXIT_WAIT_H_
+diff --git a/test/test-loader-lock.sh b/test/test-loader-lock.sh
+index e45964d..1220283 100755
+--- a/test/test-loader-lock.sh
++++ b/test/test-loader-lock.sh
+@@ -2,11 +2,12 @@
+ # Checks that no CUPTI or driver callback path takes the dynamic loader's
+ # lock, which deadlocks against a thread inside dlopen that calls into CUDA.
+ #
+-#   1. libparcagpucupti.so imports no __cxa_thread_atexit: no thread_local
+-#      has a destructor to register (registering takes the loader lock).
+-#   2. Against mock CUPTI with PC sampling on, no dlopen, dlclose, dlsym,
+-#      dladdr or __cxa_thread_atexit_impl call happens after initialization
+-#      (loader_lock_guard.so counts them while the harness has it armed).
++#   Against mock CUPTI with PC sampling on, no dlopen, dlclose, dlsym,
++#   dladdr or __cxa_thread_atexit_impl call happens after initialization
++#   (loader_lock_guard.so counts them while the harness has it armed). The
++#   first use of a thread_local with a destructor registers it through
++#   __cxa_thread_atexit_impl, so this also catches one on a callback path;
++#   initialization may create one, as its dlopen calls take the lock anyway.
+ #
+ # Prerequisites: make local
+ set -euo pipefail
+@@ -23,11 +24,6 @@ done
+ export LD_LIBRARY_PATH="$BUILD_DIR/lib:${LD_LIBRARY_PATH:-}"
+ 
+ fail=0
+-if nm -D --undefined-only "$LIB" | grep -q '__cxa_thread_atexit'; then
+-  echo "FAIL: $LIB imports __cxa_thread_atexit (a thread_local with a destructor)"
+-  fail=1
+-fi
+-
+ out="$(PARCAGPU_PC_SAMPLING_RATE=1000 LD_PRELOAD="$GUARD" \
+   "$TEST_BIN" "$LIB" --threads=4 --num-gpus=2 --launch-rate=2000 \
+   --duration=2 2>&1)" || true
+-- 
+2.53.0
+
