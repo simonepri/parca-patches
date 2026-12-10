@@ -1,0 +1,131 @@
+From 8871a42a8d9f060acea6a27402017e25c8101e44 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:46:46 +0000
+Subject: [PATCH 14/16] fix: set NVTX_INJECTION64_PATH at cuInit only where
+ setenv is thread-safe
+
+parcagpu adds NVTX_INJECTION64_PATH to the environment inside cuInit.
+When that grows the environ array, glibc before 2.41 reallocates it and
+frees the old one, so any other thread in getenv() or walking environ at
+that moment reads freed memory. A process that already added one
+variable (an os.environ assignment in Python does) and has a thread
+reading the environment during its first CUDA init crashes with SIGSEGV
+almost every time on glibc 2.39.
+
+Check the glibc version first. On 2.41 and later, which never free a
+replaced environ array, keep setting the variable. On older versions
+skip it and log that the launcher should set NVTX_INJECTION64_PATH, as
+the README already recommends. A value that is already set is left alone
+without calling setenv at all.
+---
+ src/nvtx_collector.cpp | 37 +++++++++++++++++++++++++++++++++----
+ test/test_nvtx.c       | 13 +++++++++++--
+ 2 files changed, 44 insertions(+), 6 deletions(-)
+
+diff --git a/src/nvtx_collector.cpp b/src/nvtx_collector.cpp
+index c93e7d8..664c171 100644
+--- a/src/nvtx_collector.cpp
++++ b/src/nvtx_collector.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include <atomic>
++#include <cstdio>
+ #include <cstring>
+ #include <ctime>
+ #include <mutex>
+@@ -14,6 +15,7 @@
+ #include "probes.h"
+ 
+ #include <dlfcn.h>
++#include <gnu/libc-version.h>
+ 
+ #include "Driver/GPU/CudaApi.h"
+ 
+@@ -261,6 +263,19 @@ void emitResourceName(uint32_t kind, uint64_t id, const char *name) {
+   g_testResourceNamesFired.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
++namespace {
++
++// glibc 2.41 and later keep every environ array they replace, so setenv is
++// safe against concurrent getenv; older versions free it.
++bool setenvIsThreadSafe() {
++  int major = 0, minor = 0;
++  if (sscanf(gnu_get_libc_version(), "%d.%d", &major, &minor) != 2)
++    return false;
++  return major > 2 || (major == 2 && minor >= 41);
++}
++
++} // namespace
++
+ void onCudaInjected() {
+   g_cudaReady.store(true, std::memory_order_release);
+ 
+@@ -268,10 +283,24 @@ void onCudaInjected() {
+   // that already made their first NVTX call before cuInit only see us if the
+   // launcher set NVTX_INJECTION64_PATH; that's the recommended setup. Never
+   // override an existing value (e.g. nsys's own injection).
+-  Dl_info info;
+-  if (dladdr(reinterpret_cast<void *>(&onCudaInjected), &info) &&
+-      info.dli_fname) {
+-    setenv("NVTX_INJECTION64_PATH", info.dli_fname, /*overwrite=*/0);
++  //
++  // Adding a variable can move the environ array. Before glibc 2.41 setenv
++  // frees the old array, so another thread inside getenv() or walking environ
++  // at that moment reads freed memory and can crash; 2.41 and later never
++  // free it. cuInit runs at an arbitrary point in a multithreaded program, so
++  // only add the variable where that is safe.
++  if (getenv("NVTX_INJECTION64_PATH") == nullptr) {
++    Dl_info info;
++    if (!setenvIsThreadSafe()) {
++      PLOG_INFO(kLogComponent,
++                "glibc %s: not setting NVTX_INJECTION64_PATH (unsafe while "
++                "other threads read the environment); set it in the launcher "
++                "to record NVTX ranges",
++                gnu_get_libc_version());
++    } else if (dladdr(reinterpret_cast<void *>(&onCudaInjected), &info) &&
++               info.dli_fname) {
++      setenv("NVTX_INJECTION64_PATH", info.dli_fname, /*overwrite=*/0);
++    }
+   }
+   const char *injectPath = getenv("NVTX_INJECTION64_PATH");
+   PLOG_DEBUG(kLogComponent, "NVTX_INJECTION64_PATH=%s",
+diff --git a/test/test_nvtx.c b/test/test_nvtx.c
+index 49531aa..2817469 100644
+--- a/test/test_nvtx.c
++++ b/test/test_nvtx.c
+@@ -14,6 +14,7 @@
+ 
+ #define _GNU_SOURCE // dladdr
+ #include <dlfcn.h>
++#include <gnu/libc-version.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -335,12 +336,20 @@ int main(void) {
+     EXPECT(events() == 0, "case9 cold path");
+ 
+   // -------- Case 10: cuInit points NVTX_INJECTION64_PATH at the library ----
++  // only on glibc 2.41 and later, where setenv is safe against other threads
++  // reading the environment; older versions leave it unset.
+   EXPECT(initCuda() == 1, "InitializeInjection returned non-1");
+   Dl_info info;
+   EXPECT(dladdr((void *)initNvtx, &info) && info.dli_fname, "dladdr");
+   const char *inj = getenv("NVTX_INJECTION64_PATH");
+-  EXPECT(inj && strcmp(inj, info.dli_fname) == 0,
+-         "NVTX_INJECTION64_PATH should point at libparcagpucupti.so");
++  int major = 0, minor = 0;
++  sscanf(gnu_get_libc_version(), "%d.%d", &major, &minor);
++  if (major > 2 || (major == 2 && minor >= 41))
++    EXPECT(inj && strcmp(inj, info.dli_fname) == 0,
++           "NVTX_INJECTION64_PATH should point at libparcagpucupti.so");
++  else
++    EXPECT(inj == NULL, "NVTX_INJECTION64_PATH should stay unset before glibc "
++                        "2.41");
+ 
+   fprintf(stderr, "PASS\n");
+   return 0;
+-- 
+2.53.0
+
