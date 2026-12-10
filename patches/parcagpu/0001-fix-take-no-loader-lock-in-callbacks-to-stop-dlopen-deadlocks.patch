@@ -1,0 +1,419 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:41:10 +0000
+Subject: [PATCH] fix: take no loader lock in CUPTI and driver callbacks
+
+parcagpu's callbacks called into glibc's dynamic loader, which takes the
+loader lock: the first call of every CUPTI and driver function looked it
+up with dlsym (Proton's dispatch), the first context creation also ran
+dlopen("libcuda.so.1", RTLD_NOLOAD), and each thread's first module load
+registered the destructor of a thread_local std::vector through
+__cxa_thread_atexit. CUPTI and the driver hold their own locks while they
+run callbacks, so a thread inside dlopen of a library whose constructor
+loads CUDA modules deadlocks against them. It hangs on the first activity
+buffer completion, where cuptiActivityGetNextRecord is looked up.
+
+Bump Proton for resolveDispatch() and call it in initialize(), before
+subscribing, so every dispatch function (Proton's and parcagpu's own) and
+its library are looked up once there. Keep the module-load path hint in
+plain thread_local pointers that need no destructor. Link with -z now, so
+no lazy PLT binding (which can take the lock too) runs in a callback. A
+new mock test, loader-lock, fails if the library imports
+__cxa_thread_atexit or if any dlopen, dlclose, dlsym, dladdr or
+__cxa_thread_atexit_impl call happens after initialization.
+---
+ CMakeLists.txt           | 16 ++++++++
+ src/agent_ctl.cpp        |  3 +-
+ src/cupti.cpp            | 43 ++++++++++++++++----
+ src/device_info.cpp      |  4 +-
+ src/pc_sampling.cpp      |  4 +-
+ test/loader_lock_guard.c | 87 ++++++++++++++++++++++++++++++++++++++++
+ test/mock_cupti.c        | 19 +++++++++
+ test/test-loader-lock.sh | 46 +++++++++++++++++++++
+ test/test_cupti_prof.c   | 21 +++++++++-
+ 9 files changed, 228 insertions(+), 15 deletions(-)
+ create mode 100644 test/loader_lock_guard.c
+ create mode 100755 test/test-loader-lock.sh
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0b7f761..d925ec9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -146,6 +146,10 @@ target_link_libraries(parcagpucupti
+     dl
+     pthread
+ )
++# Bind every import at load time. A lazy PLT binding made from a CUPTI or
++# driver callback can take the dynamic loader's lock (glibc add_dependency),
++# which deadlocks against a thread inside dlopen that calls into CUDA.
++target_link_options(parcagpucupti PRIVATE -Wl,-z,now)
+ 
+ # Set output directory
+ set_target_properties(parcagpucupti PROPERTIES
+@@ -209,6 +213,16 @@ if(BUILD_TESTS)
+         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+     )
+ 
++    # LD_PRELOAD shim counting loader-lock calls from callbacks
++    # (test-loader-lock.sh).
++    add_library(loader_lock_guard SHARED
++        test/loader_lock_guard.c
++    )
++    target_link_libraries(loader_lock_guard dl)
++    set_target_properties(loader_lock_guard PROPERTIES
++        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
++    )
++
+     # Create libcuda.so.1 symlink for test (Proton expects libcuda.so.1)
+     add_custom_command(TARGET cuda_mock POST_BUILD
+         COMMAND ${CMAKE_COMMAND} -E create_symlink
+@@ -363,6 +377,8 @@ if(BUILD_TESTS)
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-graph-rate-limit.sh)
+     parcagpu_test(pc-contexts LABELS mock
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-pc-contexts.sh)
++    parcagpu_test(loader-lock LABELS mock
++        COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-loader-lock.sh)
+     find_program(GO_EXECUTABLE go)
+     if(GO_EXECUTABLE)
+         add_test(NAME agent-ctl COMMAND ${GO_EXECUTABLE} test -count=1 ./...
+diff --git a/src/agent_ctl.cpp b/src/agent_ctl.cpp
+index 58f8f15..f801acb 100644
+--- a/src/agent_ctl.cpp
++++ b/src/agent_ctl.cpp
+@@ -28,8 +28,7 @@ namespace {
+ constexpr const char *kLogComponent = "agent_ctl";
+ } // namespace
+ 
+-// Driver calls Proton's dispatch table lacks, defined in device_info.cpp
+-// (lazily dlsym'd from the already-loaded libcuda).
++// Driver calls Proton's dispatch table lacks, defined in device_info.cpp.
+ namespace proton::cuda {
+ template <bool CheckSuccess> CUresult deviceGetUuid(CUuuid *uuid, CUdevice dev);
+ template <bool CheckSuccess> CUresult ctxPushCurrent(CUcontext ctx);
+diff --git a/src/cupti.cpp b/src/cupti.cpp
+index 51a4e76..75967d2 100644
+--- a/src/cupti.cpp
++++ b/src/cupti.cpp
+@@ -86,7 +86,20 @@ thread_local uint32_t runtimeEnterCorrelationId = 0;
+ // resource record has no filename, so carry that optional hint across the
+ // synchronous call. Canonicalize in the application's cwd/mount namespace.
+ // Data/DataEx, JIT linking and deferred loads deliberately have no path hint.
+-thread_local std::vector<std::string> moduleLoadPaths;
++// realpath() results by nesting depth, freed at the call's EXIT. Only
++// trivially destructible thread_locals on callback paths: the first use of
++// one with a destructor registers it through __cxa_thread_atexit, which
++// takes the dynamic loader's lock (see resolveDispatch in initialize()).
++constexpr int kMaxModuleLoadDepth = 4;
++thread_local char *moduleLoadPaths[kMaxModuleLoadDepth];
++thread_local int moduleLoadDepth = 0;
++
++static const char *currentModuleLoadPath() {
++  const int d = moduleLoadDepth;
++  if (d == 0 || d > kMaxModuleLoadDepth || !moduleLoadPaths[d - 1])
++    return "";
++  return moduleLoadPaths[d - 1];
++}
+ 
+ uint32_t currentRuntimeCorrelationId() { return runtimeEnterCorrelationId; }
+ 
+@@ -854,6 +867,14 @@ public:
+       return false;
+     }
+ 
++    // Look up every CUPTI and driver function parcagpu calls now, before
++    // any callback can run. A first call looks its function up with dlsym
++    // (and dlopen), which take the dynamic loader's lock; from a callback,
++    // where CUPTI or the driver holds a lock of its own, that deadlocks
++    // against a thread inside dlopen whose constructor calls into CUDA.
++    if (int missing = proton::resolveDispatch())
++      PLOG_DEBUG(kLogComponent, "%d CUPTI/driver functions not found", missing);
++
+     parcagpu::agentCtlInit();
+ 
+     // Check if PC sampling is supported: asked for by the environment, or
+@@ -1464,9 +1485,8 @@ private:
+           if (modData && modData->pCubin && modData->cubinSize > 0) {
+             PLOG_DEBUG(kLogComponent, "Module loaded: cubin=%p size=%zu",
+                        modData->pCubin, modData->cubinSize);
+-            profiler.pcSampling.loadModule(
+-                modData->pCubin, modData->cubinSize,
+-                moduleLoadPaths.empty() ? "" : moduleLoadPaths.back());
++            profiler.pcSampling.loadModule(modData->pCubin, modData->cubinSize,
++                                           currentModuleLoadPath());
+           }
+           break;
+         }
+@@ -1518,10 +1538,17 @@ private:
+             char *path = params && params->fname
+                              ? realpath(params->fname, nullptr)
+                              : nullptr;
+-            moduleLoadPaths.emplace_back(path ? path : "");
+-            free(path);
+-          } else if (!moduleLoadPaths.empty()) {
+-            moduleLoadPaths.pop_back();
++            if (moduleLoadDepth < kMaxModuleLoadDepth)
++              moduleLoadPaths[moduleLoadDepth] = path;
++            else
++              free(path);
++            moduleLoadDepth++;
++          } else if (moduleLoadDepth > 0) {
++            moduleLoadDepth--;
++            if (moduleLoadDepth < kMaxModuleLoadDepth) {
++              free(moduleLoadPaths[moduleLoadDepth]);
++              moduleLoadPaths[moduleLoadDepth] = nullptr;
++            }
+           }
+           return;
+         }
+diff --git a/src/device_info.cpp b/src/device_info.cpp
+index 513f770..4c6de0f 100644
+--- a/src/device_info.cpp
++++ b/src/device_info.cpp
+@@ -19,8 +19,8 @@ constexpr const char *kLogComponent = "device_info";
+ } // namespace
+ 
+ // Proton's CUDA dispatch table lacks these driver calls, and its ExternLibCuda
+-// is private to CudaApi.cpp; declare an equivalent lazily-dlopen'd handle here
+-// rather than patching the submodule.
++// is private to CudaApi.cpp; declare an equivalent handle here rather than
++// patching the submodule. proton::resolveDispatch() looks these up at init.
+ namespace proton::cuda {
+ struct ExternLibCudaDeviceInfo : public ExternLibBase {
+   using RetType = CUresult;
+diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
+index f29ce40..a20ff6a 100644
+--- a/src/pc_sampling.cpp
++++ b/src/pc_sampling.cpp
+@@ -23,8 +23,8 @@ constexpr const char *kLogComponent = "pc_sampling";
+ } // namespace
+ 
+ // Proton's CUPTI dispatch table has no getter for PC sampling attributes;
+-// declare one here (same macro, same lazily-dlopen'd libcupti) rather than
+-// patching the submodule.
++// declare one here (same macro, same libcupti) rather than patching the
++// submodule.
+ namespace proton::cupti {
+ template <bool CheckSuccess>
+ CUptiResult pcSamplingGetConfigurationAttribute(
+diff --git a/test/loader_lock_guard.c b/test/loader_lock_guard.c
+new file mode 100644
+index 0000000..1e94376
+--- /dev/null
++++ b/test/loader_lock_guard.c
+@@ -0,0 +1,87 @@
++// LD_PRELOAD shim for test-loader-lock.sh: counts calls into glibc functions
++// that take the dynamic loader's lock (dl_load_lock) while the harness has it
++// armed, that is, while every parcagpu call comes from a CUPTI callback.
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <link.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++static atomic_int g_armed;
++static atomic_long g_calls;
++
++static void *(*real_dlopen)(const char *, int);
++static int (*real_dlclose)(void *);
++static void *(*real_dlsym)(void *, const char *);
++static int (*real_dladdr)(const void *, Dl_info *);
++static int (*real_dladdr1)(const void *, Dl_info *, void **, int);
++static int (*real_cxa_thread_atexit_impl)(void (*)(void *), void *, void *);
++
++static void *real(const char *name, const char *version, const char *old) {
++  void *p = dlvsym(RTLD_NEXT, name, version);
++  if (!p && old)
++    p = dlvsym(RTLD_NEXT, name, old);
++  if (!p) {
++    fprintf(stderr, "[LOADER_GUARD] no %s\n", name);
++    abort();
++  }
++  return p;
++}
++
++__attribute__((constructor)) static void init(void) {
++  real_dlopen = real("dlopen", "GLIBC_2.34", "GLIBC_2.2.5");
++  real_dlclose = real("dlclose", "GLIBC_2.34", "GLIBC_2.2.5");
++  real_dlsym = real("dlsym", "GLIBC_2.34", "GLIBC_2.2.5");
++  real_dladdr = real("dladdr", "GLIBC_2.34", "GLIBC_2.2.5");
++  real_dladdr1 = real("dladdr1", "GLIBC_2.34", "GLIBC_2.3.3");
++  real_cxa_thread_atexit_impl =
++      real("__cxa_thread_atexit_impl", "GLIBC_2.18", NULL);
++}
++
++static void note(const char *fn, const char *arg, void *caller) {
++  if (!atomic_load(&g_armed))
++    return;
++  atomic_fetch_add(&g_calls, 1);
++  fprintf(stderr, "[LOADER_GUARD] %s(%s) called from %p in a callback\n", fn,
++          arg ? arg : "", caller);
++}
++
++// Arms (1) or disarms (0) the guard; returns the calls counted while armed.
++long loader_guard_arm(int arm) {
++  atomic_store(&g_armed, arm);
++  return atomic_load(&g_calls);
++}
++
++void *dlopen(const char *file, int mode) {
++  note("dlopen", file, __builtin_return_address(0));
++  return real_dlopen(file, mode);
++}
++
++int dlclose(void *handle) {
++  note("dlclose", NULL, __builtin_return_address(0));
++  return real_dlclose(handle);
++}
++
++void *dlsym(void *handle, const char *name) {
++  note("dlsym", name, __builtin_return_address(0));
++  return real_dlsym(handle, name);
++}
++
++int dladdr(const void *addr, Dl_info *info) {
++  note("dladdr", NULL, __builtin_return_address(0));
++  return real_dladdr(addr, info);
++}
++
++int dladdr1(const void *addr, Dl_info *info, void **extra, int flags) {
++  note("dladdr1", NULL, __builtin_return_address(0));
++  return real_dladdr1(addr, info, extra, flags);
++}
++
++// libstdc++ registers a thread_local's destructor through this at the
++// variable's first use on each thread.
++int __cxa_thread_atexit_impl(void (*func)(void *), void *obj,
++                             void *dso_symbol) {
++  note("__cxa_thread_atexit_impl", NULL, __builtin_return_address(0));
++  return real_cxa_thread_atexit_impl(func, obj, dso_symbol);
++}
+diff --git a/test/mock_cupti.c b/test/mock_cupti.c
+index 5ee4c30..abf1580 100644
+--- a/test/mock_cupti.c
++++ b/test/mock_cupti.c
+@@ -671,9 +671,28 @@ void __mock_cupti_fire_resource_callbacks(int num_contexts) {
+     modData.cubinSize = sizeof(fake);
+   }
+   resData.resourceDescriptor = &modData;
++  // Inside cuModuleLoad, as the driver does for a module loaded from a file.
++  CUmodule module = NULL;
++  cuModuleLoad_params loadParams = {&module, "/proc/self/exe"};
++  CUpti_CallbackData loadCb;
++  memset(&loadCb, 0, sizeof(loadCb));
++  loadCb.functionParams = &loadParams;
++  loadCb.context = resData.context;
++  int loadEnabled = __mock_cupti_is_callback_enabled(
++      CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuModuleLoad);
++  loadCb.callbackSite = CUPTI_API_ENTER;
++  if (loadEnabled)
++    __cupti_runtime_api_callback(__cupti_runtime_api_userdata,
++                                 CUPTI_CB_DOMAIN_DRIVER_API,
++                                 CUPTI_DRIVER_TRACE_CBID_cuModuleLoad, &loadCb);
+   __cupti_runtime_api_callback(__cupti_runtime_api_userdata,
+                                CUPTI_CB_DOMAIN_RESOURCE,
+                                CUPTI_CBID_RESOURCE_MODULE_LOADED, &resData);
++  loadCb.callbackSite = CUPTI_API_EXIT;
++  if (loadEnabled)
++    __cupti_runtime_api_callback(__cupti_runtime_api_userdata,
++                                 CUPTI_CB_DOMAIN_DRIVER_API,
++                                 CUPTI_DRIVER_TRACE_CBID_cuModuleLoad, &loadCb);
+ }
+ 
+ CUptiResult cuptiActivityDisable(CUpti_ActivityKind kind) {
+diff --git a/test/test-loader-lock.sh b/test/test-loader-lock.sh
+new file mode 100755
+index 0000000..e45964d
+--- /dev/null
++++ b/test/test-loader-lock.sh
+@@ -0,0 +1,46 @@
++#!/bin/bash
++# Checks that no CUPTI or driver callback path takes the dynamic loader's
++# lock, which deadlocks against a thread inside dlopen that calls into CUDA.
++#
++#   1. libparcagpucupti.so imports no __cxa_thread_atexit: no thread_local
++#      has a destructor to register (registering takes the loader lock).
++#   2. Against mock CUPTI with PC sampling on, no dlopen, dlclose, dlsym,
++#      dladdr or __cxa_thread_atexit_impl call happens after initialization
++#      (loader_lock_guard.so counts them while the harness has it armed).
++#
++# Prerequisites: make local
++set -euo pipefail
++
++SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
++ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
++BUILD_DIR="${TEST_BUILD_DIR:-$ROOT/build-local}"
++LIB="${PARCAGPU_TEST_LIB:-$BUILD_DIR/lib/libparcagpucupti.so}"
++GUARD="$BUILD_DIR/lib/libloader_lock_guard.so"
++TEST_BIN="$BUILD_DIR/bin/test_cupti_prof"
++for f in "$LIB" "$GUARD" "$TEST_BIN"; do
++  [ -f "$f" ] || { echo "error: $f not found (run 'make local')" >&2; exit 1; }
++done
++export LD_LIBRARY_PATH="$BUILD_DIR/lib:${LD_LIBRARY_PATH:-}"
++
++fail=0
++if nm -D --undefined-only "$LIB" | grep -q '__cxa_thread_atexit'; then
++  echo "FAIL: $LIB imports __cxa_thread_atexit (a thread_local with a destructor)"
++  fail=1
++fi
++
++out="$(PARCAGPU_PC_SAMPLING_RATE=1000 LD_PRELOAD="$GUARD" \
++  "$TEST_BIN" "$LIB" --threads=4 --num-gpus=2 --launch-rate=2000 \
++  --duration=2 2>&1)" || true
++grep '\[LOADER_GUARD\]' <<<"$out" | sort | uniq -c || true
++line="$(grep 'loader lock calls from callbacks' <<<"$out" || true)"
++if [ -z "$line" ]; then
++  echo "FAIL: harness did not report loader lock calls"
++  tail -20 <<<"$out"
++  fail=1
++elif ! grep -q 'callbacks: 0$' <<<"$line"; then
++  echo "FAIL: $line"
++  fail=1
++fi
++
++[ "$fail" -eq 0 ] && echo "PASS: no loader lock calls from callbacks"
++exit "$fail"
+diff --git a/test/test_cupti_prof.c b/test/test_cupti_prof.c
+index 0c6726c..532a8cf 100644
+--- a/test/test_cupti_prof.c
++++ b/test/test_cupti_prof.c
+@@ -1123,6 +1123,16 @@ int main(int argc, char **argv) {
+   typedef void (*FireResourceCallbacksFunc)(int);
+   FireResourceCallbacksFunc fireResourceCbs = (FireResourceCallbacksFunc)dlsym(
+       RTLD_DEFAULT, "__mock_cupti_fire_resource_callbacks");
++
++  // Under test-loader-lock.sh, count calls that take the dynamic loader's
++  // lock from here on: every parcagpu call after initialization is from a
++  // callback.
++  typedef long (*LoaderGuardArmFunc)(int);
++  LoaderGuardArmFunc loaderGuardArm =
++      (LoaderGuardArmFunc)dlsym(RTLD_DEFAULT, "loader_guard_arm");
++  if (loaderGuardArm)
++    loaderGuardArm(1);
++
+   if (fireResourceCbs) {
+     fireResourceCbs(config.num_gpus);
+   }
+@@ -1143,6 +1153,15 @@ int main(int argc, char **argv) {
+   // Run test
+   run_test(&config, kernel_names);
+ 
++  int exitCode = 0;
++  if (loaderGuardArm) {
++    long calls = loaderGuardArm(0);
++    fprintf(stderr, "[Process %d] loader lock calls from callbacks: %ld\n",
++            proc_id, calls);
++    if (calls != 0)
++      exitCode = 1;
++  }
++
+   // Cleanup
+   free_kernel_names(kernel_names);
+ 
+@@ -1195,5 +1214,5 @@ int main(int argc, char **argv) {
+   if (pcReport)
+     pcReport();
+ 
+-  _exit(0);
++  _exit(exitCode);
+ }

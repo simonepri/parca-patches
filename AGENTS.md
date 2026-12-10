@@ -3,7 +3,7 @@
 ## Context
 
 - **Governs patch development for the Parca server, parca-agent, and parcagpu**: this document defines the patch engineering standards, release conventions, and verification workflow for the `parca-patches` repository.
-- **Pinned upstream versions**: Parca `v0.30.0`, set by `PARCA_UPSTREAM` in `mise.toml`, parca-agent `main` at commit `84bca8b`, set by `PARCA_AGENT_UPSTREAM` as a full commit SHA, and parcagpu `main` at commit `e3072ab`, set by `PARCAGPU_UPSTREAM` as a full commit SHA.
+- **Pinned upstream versions**: Parca `v0.30.0`, set by `PARCA_UPSTREAM` in `mise.toml`, parca-agent `main` at commit `84bca8b`, set by `PARCA_AGENT_UPSTREAM` as a full commit SHA, and parcagpu `main` at commit `43988b7`, set by `PARCAGPU_UPSTREAM` as a full commit SHA.
 
 # Security & Confidentiality
 

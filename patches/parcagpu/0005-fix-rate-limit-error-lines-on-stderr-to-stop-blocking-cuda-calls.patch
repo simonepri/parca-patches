@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:41:10 +0000
+Subject: [PATCH] fix: print at most 10 error lines a second to stderr to stop
+ flooding it
+
+Every error-level record is printed to stderr with no limit. The API
+callback's catch-all logs at error level, so a call that throws on every
+CUDA call prints a line per call and, with stderr on a full pipe, blocks
+the application thread inside the callback.
+
+Print at most 10 error lines a second to stderr, followed by a count of
+the lines dropped. Records still reach the log probe and the replay ring
+as before; PARCAGPU_DEBUG still prints everything.
+---
+ src/log.cpp | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/log.cpp b/src/log.cpp
+index 1ae7724..f2f2591 100644
+--- a/src/log.cpp
++++ b/src/log.cpp
+@@ -208,6 +208,27 @@ void copyStr(char *dst, size_t cap, const char *src) {
+   dst[n] = '\0';
+ }
+ 
++// Errors go to stderr whatever the configuration; one raised on every CUDA
++// call must not flood it, or stall the caller on a full pipe. At most
++// kStderrErrorsPerSec a second, then one line saying how many were dropped.
++constexpr uint64_t kStderrErrorsPerSec = 10;
++
++bool stderrErrorAllowed() {
++  static std::atomic<uint64_t> second{0}, count{0}, dropped{0};
++  const uint64_t now = monotonicNs() / 1000000000ULL;
++  uint64_t prev = second.load(std::memory_order_relaxed);
++  if (now != prev && second.compare_exchange_strong(prev, now)) {
++    count.store(0, std::memory_order_relaxed);
++    if (uint64_t d = dropped.exchange(0, std::memory_order_relaxed))
++      fprintf(stderr, "[PARCAGPU] ERROR log: %lu error lines not printed\n",
++              (unsigned long)d);
++  }
++  if (count.fetch_add(1, std::memory_order_relaxed) < kStderrErrorsPerSec)
++    return true;
++  dropped.fetch_add(1, std::memory_order_relaxed);
++  return false;
++}
++
+ void printStderr(const Record &r) {
+   fprintf(stderr, "[%lu.%09lu] [PARCAGPU] %s %s: %s\n",
+           (unsigned long)(r.timeNs / 1000000000ULL),
+@@ -276,7 +297,7 @@ void write(Level level, int32_t code, const char *component, const char *fmt,
+     r.message[n - 1] = '\0';
+ 
+   const Config &c = config();
+-  if (c.stderrAll || level >= kError)
++  if (c.stderrAll || (level >= kError && stderrErrorAllowed()))
+     printStderr(r);
+   if (level == kTrace)
+     return;

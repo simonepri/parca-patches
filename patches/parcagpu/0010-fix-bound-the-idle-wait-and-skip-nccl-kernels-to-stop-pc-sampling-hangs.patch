@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:41:14 +0000
+Subject: [PATCH] fix: keep PC sampling windows from hanging NCCL ranks
+
+While a context samples (KERNEL_SERIALIZED), CUPTI makes each kernel launch
+wait until that kernel finishes: a 50 ms kernel launched inside a window
+took 55.8 ms to launch. And opening a window waits for the context to go
+idle with cuCtxSynchronize, which has no timeout. Both hang a process whose
+GPU work waits for another process that waits for it on the CPU. Two ranks,
+rank 0 enqueues an NCCL all-reduce then meets rank 1 at a gloo barrier,
+rank 1 enqueues its side after the barrier: with PARCAGPU_PC_SAMPLING_RATE
+set, rank 0 hung in 15 of 15 runs at rate 5000 and 2 of 5 at the default
+rate, inside cuLaunchKernelEx of the NCCL kernel (in CUPTI) or in the
+window's cuCtxSynchronize; without PC sampling it finished every time.
+
+Launch NCCL kernels (symbol name containing "nccl") outside windows: close
+an open window at the launch's ENTER, and never open one on it. Wait for
+the context to go idle on a helper thread for at most 100 ms; if it isn't,
+open no window this time, and while that wait is still pending, open none
+without waiting. The helper thread starts when PC sampling is set up, so no
+thread is created inside a CUDA callback. The idle wait alone still hung 10
+of 10 runs and the NCCL rule alone 6 of 6; together 0 of 40, and the
+processes still collected PC samples.
+---
+ src/cupti.cpp       | 23 ++++++++++-
+ src/pc_sampling.cpp | 93 ++++++++++++++++++++++++++++++++++++++++++++-
+ src/pc_sampling.h   |  6 +++
+ 3 files changed, 119 insertions(+), 3 deletions(-)
+
+diff --git a/src/cupti.cpp b/src/cupti.cpp
+index a253825..3df0a1d 100644
+--- a/src/cupti.cpp
++++ b/src/cupti.cpp
+@@ -257,6 +257,15 @@ public:
+   static bool captureFree() { return g_streamCaptures.load() == 0; }
+ };
+ 
++// A kernel that waits for other processes: NCCL's collectives and
++// point-to-point kernels. While its context samples, CUPTI's serialized mode
++// makes the launch wait until the kernel finishes, which may be never if the
++// peer waits for this thread first (on a CPU barrier, say).
++static bool waitsForPeers(const CUpti_CallbackData *cbdata) {
++  const char *name = cbdata->symbolName;
++  return name && strstr(name, "nccl") != nullptr;
++}
++
+ static bool isBeginCapture(CUpti_CallbackId cbid) {
+   switch (cbid) {
+   case CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture:
+@@ -1176,6 +1185,7 @@ private:
+     if (pcArmed.load(std::memory_order_acquire))
+       return;
+     loadNvperf();
++    parcagpu::PCSampling::startIdleWaiter();
+     parcagpu::gate::setOverdueHandler(closeOverdueWindow);
+     parcagpu::gate::enable();
+     proton::cupti::enableDomain<true>(1, subscriber,
+@@ -1757,7 +1767,18 @@ private:
+             // Sample if the agent's configuration grants this context's
+             // device, or with no agent configuration if the environment asks.
+             const AgentConfig cfg = agentCtlConfig();
+-            if (isKernelLaunchCb &&
++            // Such a kernel launches outside windows: close an open one
++            // first, and don't open one on it.
++            const bool peerKernel = isKernelLaunchCb && waitsForPeers(cbdata);
++            if (peerKernel && profiler.pcSampling.isSampling(cbdata->context)) {
++              PLOG_DEBUG(kLogComponent,
++                         "PC sampling: closing the window on ctx=%p before "
++                         "%s",
++                         cbdata->context, cbdata->symbolName);
++              if (profiler.pcSampling.stop(cbdata->context) && !cfg.active)
++                controllerMaybeUpdate();
++            }
++            if (isKernelLaunchCb && !peerKernel &&
+                 (cfg.active || profiler.pcSampling.envSampling) &&
+                 g_streamCaptures.load(std::memory_order_relaxed) == 0) {
+               auto &st = g_pcSamplingState;
+diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
+index a730882..512204e 100644
+--- a/src/pc_sampling.cpp
++++ b/src/pc_sampling.cpp
+@@ -12,11 +12,14 @@
+ #include "probes.h"
+ #include "profiling_access.h"
+ #include <algorithm>
++#include <chrono>
++#include <condition_variable>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <memory>
+ #include <stdexcept>
++#include <thread>
+ #include <tuple>
+ 
+ namespace {
+@@ -710,6 +713,85 @@ void PCSampling::initialize(CUcontext context, uint32_t factor,
+       });
+ }
+ 
++namespace {
++
++// How long a launch opening a window waits for its context to go idle.
++constexpr uint64_t kIdleWaitNs = 100'000'000ULL;
++
++// Waits for a context to go idle (cuCtxSynchronize, which has no timeout) on
++// a helper thread, so that the launching thread waits at most a bound. The
++// GPU may be busy with work that only finishes once this thread moves on:
++// an NCCL kernel whose peer process waits for this one on the CPU.
++class IdleWaiter {
++public:
++  // Starts the helper thread; once only.
++  void start() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (started_)
++      return;
++    started_ = true;
++    try {
++      std::thread([this] { run(); }).detach();
++      running_ = true;
++    } catch (...) {
++    }
++  }
++
++  // True if ctx went idle within timeoutNs. False if not, or at once while
++  // an earlier wait is still in progress.
++  bool wait(CUcontext ctx, uint64_t timeoutNs) {
++    std::unique_lock<std::mutex> lock(mutex_);
++    if (pending_ || waiting_)
++      return false;
++    if (!running_) {
++      lock.unlock();
++      proton::cuda::ctxSynchronize<false>();
++      return true;
++    }
++    pending_ = ctx;
++    cv_.notify_all();
++    return cv_.wait_for(lock, std::chrono::nanoseconds(timeoutNs),
++                        [this] { return !pending_ && !waiting_; });
++  }
++
++private:
++  void run() {
++    InternalScope internal; // its driver calls aren't the application's
++    std::unique_lock<std::mutex> lock(mutex_);
++    for (;;) {
++      cv_.wait(lock, [this] { return pending_ != nullptr; });
++      CUcontext ctx = pending_;
++      pending_ = nullptr;
++      waiting_ = true;
++      lock.unlock();
++      if (agentCtlPushContext(ctx)) {
++        proton::cuda::ctxSynchronize<false>();
++        agentCtlPopContext();
++      }
++      lock.lock();
++      waiting_ = false;
++      cv_.notify_all();
++    }
++  }
++
++  std::mutex mutex_;
++  std::condition_variable cv_;
++  CUcontext pending_ = nullptr; // a wait asked for, not yet taken
++  bool waiting_ = false;        // the helper is synchronizing
++  bool started_ = false;
++  bool running_ = false;
++};
++
++// Never destroyed: its thread may still wait on it at exit.
++IdleWaiter &idleWaiter() {
++  static IdleWaiter *w = new IdleWaiter;
++  return *w;
++}
++
++} // namespace
++
++void PCSampling::startIdleWaiter() { idleWaiter().start(); }
++
+ bool PCSampling::start(CUcontext context, uint64_t gapNs, uint64_t windowNs) {
+   // Refuse before anything else (see contextIds); checked again under the
+   // lock below.
+@@ -733,8 +815,15 @@ bool PCSampling::start(CUcontext context, uint64_t gapNs, uint64_t windowNs) {
+       return false;
+   }
+   // CUPTI requires the GPU to be idle before starting PC sampling. Before
+-  // closing the gate, so that only this thread waits for it.
+-  proton::cuda::ctxSynchronize<false>();
++  // closing the gate, so that only this thread waits for it, and for a
++  // bounded time: work that waits for another process may not finish until
++  // this thread goes on. Then no window this time.
++  if (!idleWaiter().wait(context, kIdleWaitNs)) {
++    PLOG_DEBUG(kLogComponent,
++               "PC sampling: ctx=%p not idle within %lu ms; no window", context,
++               (unsigned long)(kIdleWaitNs / 1'000'000));
++    return false;
++  }
+   gate::Closed gate;
+   if (!gate.ok())
+     return false;
+diff --git a/src/pc_sampling.h b/src/pc_sampling.h
+index 4c607eb..fe4dcb7 100644
+--- a/src/pc_sampling.h
++++ b/src/pc_sampling.h
+@@ -126,6 +126,12 @@ public:
+   // Thread-safe.
+   bool start(CUcontext context, uint64_t gapNs, uint64_t windowNs);
+ 
++  // Starts the thread start() waits on for a context to go idle. Called once
++  // PC sampling is set up (at initialization or on the agent's first grant),
++  // so that no thread is created inside a CUDA callback. Without it start()
++  // waits for idle on the launching thread, with no bound.
++  static void startIdleWaiter();
++
+   // If set, state changes (start, prepare, applyAgentConfig) happen only
+   // while it's true, checked with the gate closed: false during a stream
+   // capture, which they'd invalidate.

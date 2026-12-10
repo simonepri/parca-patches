@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:41:10 +0000
+Subject: [PATCH] fix: expire unseen graph entries by time, not by buffer count
+
+A sampled cuGraphLaunch is kept in the graph correlation map until its
+kernel records arrive. An entry whose kernels have not shown up is dropped
+once 100 activity buffers have completed since it was inserted. CUPTI
+delivers buffers in bursts (parcagpu sets a 1 s flush period), and a busy
+process fills hundreds of 128 KB buffers per second, so by the time the
+buffer holding a launch's kernels is processed, more than 100 earlier
+buffers from the same burst have advanced the count and the entry is gone.
+With the default rate limits, 4 threads launching 8- or 256-kernel graphs
+on one GPU got kernel records for 56 of 640 and 512 of 20480 expected
+kernels; 73 of 80 and 78 of 80 entries were dropped by this fallback.
+
+Record the insertion time instead and drop an entry that saw no kernel
+after 10 s. The same runs now emit 640 of 640 and 20480 of 20480.
+---
+ src/correlation_filter.cpp | 11 +++++++----
+ src/correlation_filter.h   | 14 ++++++++++----
+ 2 files changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/src/correlation_filter.cpp b/src/correlation_filter.cpp
+index 1775880..1db0fcb 100644
+--- a/src/correlation_filter.cpp
++++ b/src/correlation_filter.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "correlation_filter.h"
+ 
++#include "coarse_clock.h"
++
+ namespace parcagpu {
+ 
+ //=============================================================================
+@@ -33,9 +35,9 @@ size_t CorrelationFilter::size() const {
+ // GraphCorrelationEntry implementation
+ //=============================================================================
+ 
+-GraphCorrelationEntry::GraphCorrelationEntry(uint32_t cycle)
++GraphCorrelationEntry::GraphCorrelationEntry(uint64_t now_ns)
+     : state{GRAPH_STATE_UNINITIALIZED, GRAPH_STATE_UNINITIALIZED},
+-      ever_seen_kernel(false), insertion_cycle(cycle) {}
++      ever_seen_kernel(false), insertion_ns(now_ns) {}
+ 
+ //=============================================================================
+ // GraphCorrelationMap implementation
+@@ -45,7 +47,7 @@ GraphCorrelationMap::GraphCorrelationMap() : current_cycle_(0) {}
+ 
+ void GraphCorrelationMap::insert(uint32_t correlation_id) {
+   std::lock_guard<std::mutex> lock(mutex_);
+-  map_.emplace(correlation_id, GraphCorrelationEntry(current_cycle_));
++  map_.emplace(correlation_id, GraphCorrelationEntry(coarseNowNs()));
+ }
+ 
+ void GraphCorrelationMap::cycle_start(uint32_t cycle) {
+@@ -71,6 +73,7 @@ bool GraphCorrelationMap::check_and_mark_seen(uint32_t correlation_id,
+ }
+ 
+ void GraphCorrelationMap::cycle_end() {
++  const uint64_t now = coarseNowNs();
+   std::lock_guard<std::mutex> lock(mutex_);
+   for (auto it = map_.begin(); it != map_.end();) {
+     bool should_remove = false;
+@@ -79,7 +82,7 @@ void GraphCorrelationMap::cycle_end() {
+       if (it->second.ever_seen_kernel) {
+         // Graph completed normally
+         should_remove = true;
+-      } else if ((current_cycle_ - it->second.insertion_cycle) > 100) {
++      } else if (now - it->second.insertion_ns > kNeverSeenTimeoutNs) {
+         // Fallback: never saw kernels and entry is very old
+         should_remove = true;
+       }
+diff --git a/src/correlation_filter.h b/src/correlation_filter.h
+index f8cc214..75cf4a6 100644
+--- a/src/correlation_filter.h
++++ b/src/correlation_filter.h
+@@ -38,15 +38,21 @@ enum GraphCorrelationState {
+ // Uses 2-slot state machine to detect when all kernels from a graph have
+ // arrived
+ struct GraphCorrelationEntry {
+-  uint8_t state[2];         // State for alternating cycles
+-  bool ever_seen_kernel;    // True once we've seen at least one kernel activity
+-  uint32_t insertion_cycle; // Buffer cycle when entry was created
++  uint8_t state[2];      // State for alternating cycles
++  bool ever_seen_kernel; // True once we've seen at least one kernel activity
++  uint64_t insertion_ns; // coarseNowNs() when the entry was created
+ 
+-  GraphCorrelationEntry(uint32_t cycle);
++  GraphCorrelationEntry(uint64_t now_ns);
+ };
+ 
+ class GraphCorrelationMap {
+ public:
++  // How long an entry whose graph produced no kernel record is kept. Records
++  // arrive within CUPTI's flush period plus the time the launch waits on the
++  // GPU; a count of buffers is no measure of that, as a backlog of hundreds
++  // of buffers is delivered in one go.
++  static constexpr uint64_t kNeverSeenTimeoutNs = 10'000'000'000ULL;
++
+   GraphCorrelationMap();
+ 
+   void insert(uint32_t correlation_id);
