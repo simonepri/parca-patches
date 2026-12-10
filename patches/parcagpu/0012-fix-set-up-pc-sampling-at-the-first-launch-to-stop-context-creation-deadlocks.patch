@@ -1,0 +1,51 @@
+From fc5c0f0f2474e5796ac79b52a33086077f26451c Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:35:28 +0000
+Subject: [PATCH 12/13] fix: set contexts up for PC sampling at their first
+ launch, not at creation
+
+With PC sampling asked for by the environment, the CONTEXT_CREATED
+callback set the new context up, which calls cuptiPCSamplingEnable.
+CUPTI then dlopens libnvperf_host, which takes the dynamic loader's lock,
+while the driver holds its context lock for the callback. A thread inside
+dlopen of a library whose constructor creates or retains a context holds
+the loader lock and waits for the context lock, so the process deadlocks.
+
+Leave the context alone in the callback. The first launch that may sample
+in it already sets it up (PCSampling::prepare) before the launch, as it
+does under agent control, so sampling loses nothing: windows only open at
+launches.
+---
+ src/cupti.cpp | 16 ++++++++--------
+ 1 file changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/src/cupti.cpp b/src/cupti.cpp
+index 3df0a1d..9463518 100644
+--- a/src/cupti.cpp
++++ b/src/cupti.cpp
+@@ -1670,14 +1670,14 @@ private:
+         case CUPTI_CBID_RESOURCE_CONTEXT_CREATED: {
+           CUcontext ctx = resData->context;
+           PLOG_DEBUG(kLogComponent, "Context created: %p", ctx);
+-          // Under agent control a context is set up for PC sampling only once
+-          // its device is granted (PCSampling::prepare), as on a GB10 the first
+-          // process to enable it owns the GPU's sampler.
+-          if (profiler.pcSampling.envSampling && !agentCtlConfig().active) {
+-            // Inside the driver, with the new context not yet in use.
+-            parcagpu::gate::Bypass bypass;
+-            profiler.pcSampling.initialize(ctx, 0, 0);
+-          }
++          // Not set up for PC sampling here: the first launch that may sample
++          // in it does that (PCSampling::prepare), before the launch. Here
++          // the driver holds its context lock, and cuptiPCSamplingEnable
++          // dlopens libnvperf_host, which takes the dynamic loader's lock: a
++          // thread inside dlopen whose constructor creates a context would
++          // deadlock against it. Under agent control a context is set up
++          // only once its device is granted, as on a GB10 the first process
++          // to enable it owns the GPU's sampler.
+           break;
+         }
+         case CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING: {
+-- 
+2.53.0
+

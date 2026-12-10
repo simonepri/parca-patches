@@ -43,6 +43,9 @@ Patches marked pending fix problems whose upstream issues and pull requests are 
 | [`0008`](patches/parcagpu/0008-fix-expire-correlation-filter-entries-by-time-to-stop-filter-growth-during-capture.patch) | pending | Launches made while a stream is captured never get a kernel record, so their correlation filter entries pile up without bound in a process that keeps capturing graphs |
 | [`0009`](patches/parcagpu/0009-fix-re-emit-a-still-loaded-cubin-copy-to-stop-pointing-at-freed-memory.patch) | pending | With PC sampling on, a cubin loaded twice whose first module unloads is re-emitted from freed memory on every metadata refresh |
 | [`0010`](patches/parcagpu/0010-fix-bound-the-idle-wait-and-skip-nccl-kernels-to-stop-pc-sampling-hangs.patch) | pending | With PC sampling on, NCCL ranks hang: a sampled NCCL launch waits for its kernel to finish, and opening a window waits for the GPU to go idle with no timeout |
+| [`0011`](patches/parcagpu/0011-fix-wait-for-idle-with-a-bound-before-disabling-pc-sampling-to-stop-nccl-hangs-on-agent-changes.patch) | pending | With PC sampling on, applying an agent configuration that stops it disables PC sampling with no timeout and can wait forever behind an NCCL kernel whose peer rank is waiting for this one |
+| [`0012`](patches/parcagpu/0012-fix-set-up-pc-sampling-at-the-first-launch-to-stop-context-creation-deadlocks.patch) | pending | With PC sampling on, setting a new context up in the context-created callback makes CUPTI `dlopen` `libnvperf_host` while the driver holds its context lock, which deadlocks against a thread in `dlopen` that creates a context |
+| [`0013`](patches/parcagpu/0013-fix-apply-agent-changes-on-the-release-thread-to-stop-pc-sampling-lock-cycles.patch) | pending | With PC sampling on, a thread waits inside a CUPTI call while holding a lock that CUDA callbacks take, so agent changes now apply only on the release thread and no lock is held across CUPTI calls |
 
 ### parca-agent
 
