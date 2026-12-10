@@ -1,0 +1,81 @@
+From d744b0ed3c50d3db55a0888d50c432faded97c6b Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 07:32:11 +0000
+Subject: [PATCH 11/13] fix: wait for idle with a bound before disabling PC
+ sampling
+
+When the agent's configuration stops allowing PC sampling on a context
+(it revokes a grant, or takes over a process that samples because the
+environment asks), applying it disables PC sampling there with
+cuptiPCSamplingDisable, and reconfiguring a context does the same.
+cuptiPCSamplingDisable waits for the context's GPU work to finish, with no
+timeout, and the configuration is applied by whichever thread polls first,
+often an application thread in a launch callback. Two ranks, rank 0
+enqueues an NCCL all-reduce and meets rank 1 at a gloo barrier, rank 1
+enqueues its side after the barrier: with PC sampling on and an agent
+attached, rank 0 hung in cuptiPCSamplingDisable under applyAgentConfig in
+5 of 10 runs, with the NCCL kernel waiting for rank 1; with agent control
+off it finished 10 of 10.
+
+Before disabling PC sampling on a context, wait for it to go idle on the
+helper thread the window start already uses, for at most 100 ms, and
+before closing the gate. If it isn't idle, the configuration stays
+committed but not done, and a later poll applies it again, as when the
+gate doesn't close; a reconfiguration waits for a later launch.
+---
+ src/pc_sampling.cpp | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
+index 512204e..ac89b8f 100644
+--- a/src/pc_sampling.cpp
++++ b/src/pc_sampling.cpp
+@@ -792,6 +792,24 @@ IdleWaiter &idleWaiter() {
+ 
+ void PCSampling::startIdleWaiter() { idleWaiter().start(); }
+ 
++namespace {
++
++// Disabling PC sampling on a context (cuptiPCSamplingDisable) waits for its
++// GPU work to finish, with no timeout, as starting it does. Work that waits
++// for another process (an NCCL kernel whose peer waits for this one on the
++// CPU) may not finish until this thread goes on, so wait for idle the same
++// bounded way first; false: not now, the caller retries later.
++bool idleForDisable(CUcontext ctx) {
++  if (idleWaiter().wait(ctx, kIdleWaitNs))
++    return true;
++  PLOG_DEBUG(kLogComponent,
++             "PC sampling: ctx=%p not idle within %lu ms; disable later", ctx,
++             (unsigned long)(kIdleWaitNs / 1'000'000));
++  return false;
++}
++
++} // namespace
++
+ bool PCSampling::start(CUcontext context, uint64_t gapNs, uint64_t windowNs) {
+   // Refuse before anything else (see contextIds); checked again under the
+   // lock below.
+@@ -930,6 +948,9 @@ void PCSampling::prepare(CUcontext context, uint32_t factor,
+   std::unique_lock<std::mutex> lock(reconfigMutex, std::try_to_lock);
+   if (!lock.owns_lock() || !needed(&rearm) || isSampling(context))
+     return; // another thread is at it, or it started sampling
++  // Before closing the gate, so that only this thread waits for it.
++  if (contextInitialized.contain(contextId) && !idleForDisable(context))
++    return; // the next launch retries
+   gate::Closed gate;
+   if (!gate.ok())
+     return; // the next launch retries
+@@ -964,6 +985,10 @@ bool PCSampling::applyAgentConfig(const std::function<void()> &commit) {
+   }
+   if (enabled.empty())
+     return true;
++  // Committed but not done: later polls apply it again (agent_ctl.h).
++  for (CUcontext ctx : enabled)
++    if (!idleForDisable(ctx))
++      return false;
+   // Close the gate only now, for the processes that have something to let go.
+   gate::Closed gate;
+   if (!gate.ok() || (captureFree && !captureFree()))
+-- 
+2.53.0
+
