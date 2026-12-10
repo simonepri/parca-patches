@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fetch the pinned parcagpu commit and its proton submodule into third_party/parcagpu and apply patches/parcagpu on top of it.
+# Fetch the pinned parcagpu commit and its proton submodule into third_party/parcagpu, then apply patches/parcagpu/proton inside proton and patches/parcagpu on top.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -21,9 +21,10 @@ cd "$TARGET"
 stamp=".git/applied-patches"
 shopt -s nullglob
 patches=("$PATCH_DIR"/*.patch)
+proton_patches=("$PATCH_DIR"/proton/*.patch)
 shopt -u nullglob
 
-want=$( (printf "%s\n" "$UPSTREAM"; if [ ${#patches[@]} -gt 0 ]; then cat "${patches[@]}"; fi) | git hash-object --stdin)
+want=$( (printf "%s\n" "$UPSTREAM"; if [ $((${#proton_patches[@]} + ${#patches[@]})) -gt 0 ]; then cat ${proton_patches[@]+"${proton_patches[@]}"} ${patches[@]+"${patches[@]}"}; fi) | git hash-object --stdin)
 
 if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then
   echo "Patches already applied to third_party/parcagpu"
@@ -34,6 +35,11 @@ if [ -f "$stamp" ] || [ -n "$(git status --porcelain)" ]; then
   echo "third_party/parcagpu has other patches or local changes; delete it to re-apply" >&2
   exit 1
 fi
+
+for p in ${proton_patches[@]+"${proton_patches[@]}"}; do
+  echo "Applying proton patch $(basename "$p")..."
+  git -C proton apply --whitespace=nowarn "$p"
+done
 
 for p in ${patches[@]+"${patches[@]}"}; do
   echo "Applying patch $(basename "$p")..."

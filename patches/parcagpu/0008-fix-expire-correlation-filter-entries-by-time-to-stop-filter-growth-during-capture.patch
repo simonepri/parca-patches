@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:41:10 +0000
+Subject: [PATCH] fix: expire correlation filter entries that never get a
+ kernel record
+
+A launch made while a stream is being captured is only recorded into the
+graph; it never produces a kernel record of its own. When such a launch
+passes the rate limiter and kernel activity is on, it goes into the
+correlation filter, and only a matching kernel record removes an entry.
+A thread that keeps capturing graphs (dynamic-shape recapture) grew the
+filter by 12.5 entries/s, the default per-thread launch rate, without
+bound: 1,249 entries after 100 s. The launch also counted toward the
+3,000-event flush even when it was not recorded, so with kernel activity
+off (no buffer completes to reset the count) application threads called
+cuptiActivityFlushAll from their launch callbacks.
+
+Stamp filter entries with their insertion time and drop those older than
+10 s, checked at most once a second when a buffer completes, as graph
+entries already are. Count only recorded launches toward the flush. The
+same capture loop now holds the filter at about 135 entries.
+---
+ src/correlation_filter.cpp | 24 +++++++++++++++++-------
+ src/correlation_filter.h   | 13 ++++++++++---
+ src/cupti.cpp              |  6 +++++-
+ 3 files changed, 32 insertions(+), 11 deletions(-)
+
+diff --git a/src/correlation_filter.cpp b/src/correlation_filter.cpp
+index 1db0fcb..8e902f2 100644
+--- a/src/correlation_filter.cpp
++++ b/src/correlation_filter.cpp
+@@ -12,23 +12,33 @@ namespace parcagpu {
+ //=============================================================================
+ 
+ void CorrelationFilter::insert(uint32_t correlation_id) {
++  const uint64_t now = coarseNowNs();
+   std::lock_guard<std::mutex> lock(mutex_);
+-  set_.insert(correlation_id);
++  map_.emplace(correlation_id, now);
+ }
+ 
+ bool CorrelationFilter::check_and_remove(uint32_t correlation_id) {
+   std::lock_guard<std::mutex> lock(mutex_);
+-  auto it = set_.find(correlation_id);
+-  if (it != set_.end()) {
+-    set_.erase(it);
+-    return true;
++  return map_.erase(correlation_id) > 0;
++}
++
++void CorrelationFilter::expire() {
++  const uint64_t now = coarseNowNs();
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (now - last_expire_ns_ < 1'000'000'000ULL)
++    return;
++  last_expire_ns_ = now;
++  for (auto it = map_.begin(); it != map_.end();) {
++    if (now - it->second > kNeverSeenTimeoutNs)
++      it = map_.erase(it);
++    else
++      ++it;
+   }
+-  return false;
+ }
+ 
+ size_t CorrelationFilter::size() const {
+   std::lock_guard<std::mutex> lock(mutex_);
+-  return set_.size();
++  return map_.size();
+ }
+ 
+ //=============================================================================
+diff --git a/src/correlation_filter.h b/src/correlation_filter.h
+index 75cf4a6..2f75dbd 100644
+--- a/src/correlation_filter.h
++++ b/src/correlation_filter.h
+@@ -6,7 +6,6 @@
+ #include <cstdint>
+ #include <mutex>
+ #include <unordered_map>
+-#include <unordered_set>
+ 
+ namespace parcagpu {
+ 
+@@ -15,15 +14,23 @@ namespace parcagpu {
+ //=============================================================================
+ 
+ // CorrelationFilter for non-graph kernel launches
+-// Insert on API callback, check-and-remove on kernel activity
++// Insert on API callback, check-and-remove on kernel activity. A launch made
++// during stream capture is only recorded into the graph and never gets a
++// kernel record of its own; expire() drops such entries.
+ class CorrelationFilter {
+ public:
++  // How long an entry with no kernel record is kept (as for graph entries).
++  static constexpr uint64_t kNeverSeenTimeoutNs = 10'000'000'000ULL;
++
+   void insert(uint32_t correlation_id);
+   bool check_and_remove(uint32_t correlation_id);
++  // Drops entries older than kNeverSeenTimeoutNs, at most once a second.
++  void expire();
+   size_t size() const;
+ 
+ private:
+-  std::unordered_set<uint32_t> set_;
++  std::unordered_map<uint32_t, uint64_t> map_; // id -> coarseNowNs() at insert
++  uint64_t last_expire_ns_ = 0;
+   mutable std::mutex mutex_;
+ };
+ 
+diff --git a/src/cupti.cpp b/src/cupti.cpp
+index 462ab41..a253825 100644
+--- a/src/cupti.cpp
++++ b/src/cupti.cpp
+@@ -1534,6 +1534,7 @@ private:
+ 
+     // End cycle - cleanup completed graph entries
+     g_graphCorrelationMap.cycle_end();
++    g_correlationFilter.expire();
+ 
+     kernel_stats::maybeEmit(/*force=*/false);
+ 
+@@ -1919,7 +1920,6 @@ private:
+           }
+         }
+ 
+-        profiler.outstandingEvents++;
+         // Emit USDT probe with signed cbid (negative for driver, positive for
+         // runtime)
+         PARCAGPU_CUDA_CORRELATION(correlationId, signedCbid, name);
+@@ -1937,6 +1937,10 @@ private:
+                      "Inserted correlationId=%u into correlation filter",
+                      correlationId);
+         }
++        // Only recorded launches bring buffers to flush: with kernel activity
++        // off no buffer completes to reset the count.
++        if (recorded)
++          profiler.outstandingEvents++;
+ 
+         // Flush if too many events pile up
+         if (profiler.outstandingEvents > 3000) {

@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](license)
 <!-- renovate: datasource=github-releases depName=parca-dev/parca -->
 [![Tested on Parca](https://img.shields.io/badge/tested%20on%20parca-v0.30.0-blue)](https://github.com/parca-dev/parca/releases/tag/v0.30.0)
-[![Tested on parcagpu](https://img.shields.io/badge/tested%20on%20parcagpu-main%20e3072ab-blue)](https://github.com/parca-dev/parcagpu/commit/e3072ab07a9da3e2201665d6f8eb9c352e46b1ec)
+[![Tested on parcagpu](https://img.shields.io/badge/tested%20on%20parcagpu-main%2043988b7-blue)](https://github.com/parca-dev/parcagpu/commit/43988b7ad0ea93b5dc6e4117af805e707febef3f)
 [![Tested on parca-agent](https://img.shields.io/badge/tested%20on%20parca--agent-main%2084bca8b-blue)](https://github.com/parca-dev/parca-agent/commit/84bca8b8abf339f0c0dc8a89754be3c5d71f35ec)
 
 [Parca](https://github.com/parca-dev/parca) server, [parca-agent](https://github.com/parca-dev/parca-agent), and [parcagpu](https://github.com/parca-dev/parcagpu) images with upstream fixes applied as patches, for running Parca with its ClickHouse storage backend and profiling GPUs with parca-agent and parcagpu before those fixes ship upstream.
@@ -26,7 +26,23 @@ Every patch is the diff of an open upstream pull request, unchanged and credited
 
 ### parcagpu
 
-No patches: the image builds a pinned upstream `main` commit, which includes [parca-dev/parcagpu#66](https://github.com/parca-dev/parcagpu/pull/66), so CUPTI keeps its activity flush period while kernel activity is on and CUDA graph launches stop slowing down the longer a process runs. Upstream publishes images for `main` commits too, so deployments can switch to upstream's image; this one stays so the next patch can ship without waiting on upstream.
+Patches in `patches/parcagpu/proton` apply inside the `proton` submodule, before the ones in `patches/parcagpu`.
+
+Patches marked pending fix problems whose upstream issues and pull requests are not open yet; they will be replaced by the upstream pull requests once those exist.
+
+| Patch | Upstream | Fixes |
+| --- | --- | --- |
+| [`proton/0001`](patches/parcagpu/proton/0001-fix-look-up-every-dispatch-function-at-initialization-to-stop-loader-lock-deadlocks.patch) | pending | Proton looks each CUPTI and driver function up with `dlsym` at its first call, often inside a CUDA callback; `resolveDispatch()` looks them all up at once (applied inside the `proton` submodule) |
+| [`0001`](patches/parcagpu/0001-fix-take-no-loader-lock-in-callbacks-to-stop-dlopen-deadlocks.patch) | pending | A process deadlocks when one thread is inside `dlopen` of a library whose constructor loads CUDA modules while a CUPTI or driver callback takes the dynamic loader lock |
+| [`0002`](patches/parcagpu/0002-fix-skip-cupti-cleanup-in-a-forked-child-to-stop-exit-hangs.patch) | pending | A child forked after CUDA is initialized hangs forever in `exit()`, because cleanup waits for a CUPTI worker thread the child does not have |
+| [`0003`](patches/parcagpu/0003-fix-expire-unseen-graph-entries-by-time-to-stop-dropping-graph-kernels.patch) | pending | Most kernels of sampled CUDA graph launches never emit `kernel_executed`, because their graph entries expire after 100 activity buffers, which a busy process fills in under a second |
+| [`0004`](patches/parcagpu/0004-fix-catch-exceptions-in-completebuffer-to-stop-process-aborts.patch) | pending | An exception while processing an activity buffer, such as `bad_alloc`, unwinds into CUPTI and terminates the process |
+| [`0005`](patches/parcagpu/0005-fix-rate-limit-error-lines-on-stderr-to-stop-blocking-cuda-calls.patch) | pending | An error raised on every CUDA call prints a stderr line per call, which blocks the application inside the call when stderr is a full pipe |
+| [`0006`](patches/parcagpu/0006-fix-set-up-pc-sampling-on-the-first-grant-to-stop-slowing-every-launch.patch) | pending | Under agent control every process loads `libnvperf_host` (about 100 MB) and passes every driver call through the PC sampling gate, about 1.3 us per launch, even if the agent never grants it a device |
+| [`0007`](patches/parcagpu/0007-fix-record-kernel-activity-in-windows-to-stop-slowing-every-launch.patch) | pending | CUPTI kernel activity costs about 3 us per kernel launch and stays on for the life of the process; it now records 10 ms windows every 100 ms (`PARCAGPU_KERNEL_ACTIVITY_GAP_MS=0` or the agent feature `PARCAGPU_FEATURE_ALL_KERNELS` keeps every launch) |
+| [`0008`](patches/parcagpu/0008-fix-expire-correlation-filter-entries-by-time-to-stop-filter-growth-during-capture.patch) | pending | Launches made while a stream is captured never get a kernel record, so their correlation filter entries pile up without bound in a process that keeps capturing graphs |
+| [`0009`](patches/parcagpu/0009-fix-re-emit-a-still-loaded-cubin-copy-to-stop-pointing-at-freed-memory.patch) | pending | With PC sampling on, a cubin loaded twice whose first module unloads is re-emitted from freed memory on every metadata refresh |
+| [`0010`](patches/parcagpu/0010-fix-bound-the-idle-wait-and-skip-nccl-kernels-to-stop-pc-sampling-hangs.patch) | pending | With PC sampling on, NCCL ranks hang: a sampled NCCL launch waits for its kernel to finish, and opening a window waits for the GPU to go idle with no timeout |
 
 ### parca-agent
 

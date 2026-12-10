@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:41:10 +0000
+Subject: [PATCH] fix: skip CUPTI cleanup in a forked child
+
+A process that forks after CUDA is initialized gives the child parcagpu's
+atexit handler but none of CUPTI's threads. When the child leaves through
+exit(), cleanup calls cuptiActivityFlushAll, which waits on a semaphore for
+CUPTI's worker thread; the worker does not exist in the child, so the child
+hangs forever. Every such child hung in a fork-then-exit(0) loop (20/20)
+while the same program without the injection exits normally (1000/1000).
+
+Record the pid that set CUPTI up and return from cleanup in any other
+process. CUPTI cannot be used in the child, and the parent still owns the
+session, so there is nothing for the child to flush or disable.
+---
+ src/cupti.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/cupti.cpp b/src/cupti.cpp
+index 75967d2..a072921 100644
+--- a/src/cupti.cpp
++++ b/src/cupti.cpp
+@@ -858,6 +858,7 @@ public:
+     }
+ 
+     PLOG_DEBUG(kLogComponent, "Starting initialization");
++    initPid = getpid();
+ 
+     loadCupti();
+     if (!proton::cupti::ExternLibCupti::lib) {
+@@ -1005,6 +1006,11 @@ public:
+     if (!initialized.exchange(false)) {
+       return; // Already cleaned up
+     }
++    // A fork() child inherits this handler but not CUPTI's threads: a flush
++    // there waits forever for CUPTI's worker. CUPTI can't run in the child,
++    // and the parent still owns the session, so there is nothing to clean up.
++    if (getpid() != initPid)
++      return;
+ 
+     PLOG_DEBUG(kLogComponent, "Cleanup started");
+ 
+@@ -1079,6 +1085,7 @@ public:
+ 
+ private:
+   std::atomic<bool> initialized{false};
++  pid_t initPid = 0; // the process that set CUPTI up; see cleanup()
+   bool pcSamplingEnabled = false;
+   bool kernelActivityEnabled = false; // CONCURRENT_KERNEL activity
+ 

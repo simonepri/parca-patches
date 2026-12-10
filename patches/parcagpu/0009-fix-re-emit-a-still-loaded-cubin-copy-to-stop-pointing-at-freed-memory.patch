@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:41:10 +0000
+Subject: [PATCH] fix: re-emit a cubin from a module that is still loaded
+
+With PC sampling on, loadModule keeps the cubin pointer CUPTI passes on the
+first load of each cubin (CRC) and re-emits it on every metadata refresh.
+That pointer is CUPTI's copy for that one module, freed when the module
+unloads. When the same cubin is loaded again (another module, as JIT
+compilers and multi-device processes do) and the first module is unloaded
+while the second stays, the refcount stays above zero, so the entry and its
+pointer are kept: every refresh then points the consumer at freed memory.
+In a test that loads a cubin twice and unloads the first module, each
+refresh emitted the old pointer, whose first bytes had become
+cd cd cd cd (reused heap) instead of 7f 45 4c 46, under the cubin's CRC.
+
+Track the pointer of every loaded copy of a cubin and, when the module
+whose copy is emitted unloads, switch to a copy still loaded. The same test
+now re-emits a live copy (7f 45 4c 46) on every refresh.
+---
+ src/pc_sampling.cpp | 20 +++++++++++++++++++-
+ src/pc_sampling.h   |  3 +++
+ 2 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
+index 4276046..a730882 100644
+--- a/src/pc_sampling.cpp
++++ b/src/pc_sampling.cpp
+@@ -1315,6 +1315,10 @@ void PCSampling::loadModule(const char *cubin, size_t cubinSize,
+     cubinCrcToCubinData[cubinCrc].second++;
+     PLOG_DEBUG(kLogComponent, "Module 0x%lx loaded (refcount=%zu)", cubinCrc,
+                cubinCrcToCubinData[cubinCrc].second);
++    std::lock_guard<std::mutex> lock(contextMutex);
++    for (auto &ref : loadedCubins)
++      if (ref.crc == cubinCrc)
++        ref.copies.push_back(cubin);
+   } else {
+     // New module — getCubinData after the contain() check so operator[]
+     // doesn't auto-insert before we test.
+@@ -1329,7 +1333,8 @@ void PCSampling::loadModule(const char *cubin, size_t cubinSize,
+     fireCubinLoadedFile(cubinCrc, cubin, cubinSize, path.c_str());
+     {
+       std::lock_guard<std::mutex> lock(contextMutex);
+-      loadedCubins.push_back({cubinCrc, cubin, cubinSize, emittedNs, path});
++      loadedCubins.push_back(
++          {cubinCrc, cubin, cubinSize, emittedNs, path, {cubin}});
+     }
+   }
+ }
+@@ -1345,6 +1350,19 @@ void PCSampling::unloadModule(const char *cubin, size_t cubinSize) {
+     cubinCrcToCubinData[cubinCrc].second = count - 1;
+     PLOG_DEBUG(kLogComponent, "Module 0x%lx unloaded (refcount=%zu)", cubinCrc,
+                count - 1);
++    // The unloaded module's copy is freed: point at one still loaded.
++    std::lock_guard<std::mutex> lock(contextMutex);
++    for (auto &ref : loadedCubins) {
++      if (ref.crc != cubinCrc)
++        continue;
++      auto it = std::find(ref.copies.begin(), ref.copies.end(), cubin);
++      if (it != ref.copies.end())
++        ref.copies.erase(it);
++      if (!ref.copies.empty() && ref.data != ref.copies.front()) {
++        ref.data = ref.copies.front();
++        getCubinData(cubinCrc)->cubin = ref.data;
++      }
++    }
+   } else {
+     cubinCrcToCubinData.erase(cubinCrc);
+     PLOG_DEBUG(kLogComponent, "Module 0x%lx unloaded (removed)", cubinCrc);
+diff --git a/src/pc_sampling.h b/src/pc_sampling.h
+index 8b9fbbd..4c607eb 100644
+--- a/src/pc_sampling.h
++++ b/src/pc_sampling.h
+@@ -244,6 +244,9 @@ private:
+     size_t size;
+     uint64_t lastEmittedNs; // monotonic; for emitMetadata staleness check
+     std::string path;       // Optional original file, not a copy or disk cache.
++    // CUPTI's copy of the cubin in each module loaded from it, freed when
++    // that module unloads; data is the first.
++    std::vector<const char *> copies;
+   };
+   std::vector<CubinRef> loadedCubins;
+ 
