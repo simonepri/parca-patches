@@ -29,13 +29,13 @@ Patches marked pending fix problems whose upstream issues and pull requests are 
 
 ### parcagpu
 
-Patches in `patches/parcagpu/proton` apply inside the `proton` submodule, before the ones in `patches/parcagpu`.
+Patches in `patches/parcagpu/proton` apply inside the `proton` submodule, after the ones in `patches/parcagpu`, which may move the submodule to another commit.
 
 Patches marked pending fix problems whose upstream issues and pull requests are not open yet; they will be replaced by the upstream pull requests once those exist.
 
 | Patch | Upstream | Fixes |
 | --- | --- | --- |
-| [`proton/0001`](patches/parcagpu/proton/0001-fix-look-up-every-dispatch-function-at-initialization-to-stop-loader-lock-deadlocks.patch) | [parca-dev/proton#1](https://github.com/parca-dev/proton/pull/1) | Proton looks each CUPTI and driver function up with `dlsym` at its first call, often inside a CUDA callback; `resolveDispatch()` looks them all up at once (applied inside the `proton` submodule) |
+| `proton/0001` | [parca-dev/proton#1](https://github.com/parca-dev/proton/pull/1) (merged) | Proton looks each CUPTI and driver function up with `dlsym` at its first call, often inside a CUDA callback; `resolveDispatch()` looks them all up at once. No longer a patch: `0001` moves the `proton` submodule to the merge commit `320156e` |
 | [`0001`](patches/parcagpu/0001-fix-take-no-loader-lock-in-callbacks-to-stop-dlopen-deadlocks.patch) | [parca-dev/parcagpu#83](https://github.com/parca-dev/parcagpu/pull/83) | A process deadlocks when one thread is inside `dlopen` of a library whose constructor loads CUDA modules while a CUPTI or driver callback takes the dynamic loader lock |
 | [`0002`](patches/parcagpu/0002-fix-skip-cupti-cleanup-in-a-forked-child-to-stop-exit-hangs.patch) | [parca-dev/parcagpu#84](https://github.com/parca-dev/parcagpu/pull/84) | A child forked after CUDA is initialized hangs forever in `exit()`, because cleanup waits for a CUPTI worker thread the child does not have |
 | [`0003`](patches/parcagpu/0003-fix-expire-unseen-graph-entries-by-time-to-stop-dropping-graph-kernels.patch) | [parca-dev/parcagpu#85](https://github.com/parca-dev/parcagpu/pull/85) | Most kernels of sampled CUDA graph launches never emit `kernel_executed`, because their graph entries expire after 100 activity buffers, which a busy process fills in under a second |
