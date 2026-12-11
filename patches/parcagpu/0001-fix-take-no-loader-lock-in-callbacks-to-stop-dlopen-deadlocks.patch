@@ -23,6 +23,7 @@ __cxa_thread_atexit or if any dlopen, dlclose, dlsym, dladdr or
 __cxa_thread_atexit_impl call happens after initialization.
 ---
  CMakeLists.txt           | 16 ++++++++
+ proton                   |  2 +-
  src/agent_ctl.cpp        |  3 +-
  src/cupti.cpp            | 43 ++++++++++++++++----
  src/device_info.cpp      |  4 +-
@@ -31,7 +32,7 @@ __cxa_thread_atexit_impl call happens after initialization.
  test/mock_cupti.c        | 19 +++++++++
  test/test-loader-lock.sh | 46 +++++++++++++++++++++
  test/test_cupti_prof.c   | 21 +++++++++-
- 9 files changed, 228 insertions(+), 15 deletions(-)
+ 10 files changed, 229 insertions(+), 16 deletions(-)
  create mode 100644 test/loader_lock_guard.c
  create mode 100755 test/test-loader-lock.sh
 
@@ -76,6 +77,13 @@ index 0b7f761..d925ec9 100644
      find_program(GO_EXECUTABLE go)
      if(GO_EXECUTABLE)
          add_test(NAME agent-ctl COMMAND ${GO_EXECUTABLE} test -count=1 ./...
+diff --git a/proton b/proton
+index bfc06a7..320156e 160000
+--- a/proton
++++ b/proton
+@@ -1 +1 @@
+-Subproject commit bfc06a7e18f129da8832a433f993700036121daa
++Subproject commit 320156e12f6e4455ecdeb8006bb2db4bb8768f15
 diff --git a/src/agent_ctl.cpp b/src/agent_ctl.cpp
 index 58f8f15..f801acb 100644
 --- a/src/agent_ctl.cpp

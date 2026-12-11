@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fetch the pinned parcagpu commit and its proton submodule into third_party/parcagpu, then apply patches/parcagpu/proton inside proton and patches/parcagpu on top.
+# Fetch the pinned parcagpu commit into third_party/parcagpu, apply patches/parcagpu, check out the proton commit they pin, then apply patches/parcagpu/proton.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -36,14 +36,17 @@ if [ -f "$stamp" ] || [ -n "$(git status --porcelain)" ]; then
   exit 1
 fi
 
+# --index records a patch that moves the proton submodule, so the update
+# below checks out the commit it pins.
+for p in ${patches[@]+"${patches[@]}"}; do
+  echo "Applying patch $(basename "$p")..."
+  git apply --index --whitespace=nowarn "$p"
+done
+git submodule update --init --recursive --depth 1
+
 for p in ${proton_patches[@]+"${proton_patches[@]}"}; do
   echo "Applying proton patch $(basename "$p")..."
   git -C proton apply --whitespace=nowarn "$p"
-done
-
-for p in ${patches[@]+"${patches[@]}"}; do
-  echo "Applying patch $(basename "$p")..."
-  git apply --whitespace=nowarn "$p"
 done
 
 echo "$want" > "$stamp"
