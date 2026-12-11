@@ -1,0 +1,141 @@
+From 336c0dfa98bde9277cf0be3ad33543f2f8f9a725 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 11:55:32 +0000
+Subject: [PATCH] pkg/cache: take the write lock in Get to stop LRU list
+ corruption
+
+The LRU wrappers in pkg/cache guard Get with a read lock, but lru.Get
+moves the entry to the front of its list, which writes to the list.
+Concurrent Gets on one cache, such as concurrent debuginfod Exists
+calls for the same upstream server, corrupt the list. The next eviction
+then takes the list's sentinel for the oldest entry and the server
+panics with "interface conversion: interface {} is nil, not
+lru.entry[...]" in removeElement.
+
+Take the write lock in Get in LRUCache, LRUWithEviction,
+LRUCacheWithTTL, and LRUCacheWithEvictionTTL. The new test runs
+concurrent Gets and Adds on each wrapper; it panics before the change
+and passes with -race after it.
+---
+ pkg/cache/cache.go               |  4 ++--
+ pkg/cache/cache_test.go          | 40 ++++++++++++++++++++++++++++++++
+ pkg/cache/cache_with_eviction.go |  4 ++--
+ pkg/cache/cache_with_ttl.go      |  8 +++----
+ 4 files changed, 48 insertions(+), 8 deletions(-)
+
+diff --git a/pkg/cache/cache.go b/pkg/cache/cache.go
+index 42848d3be..c591e4f4e 100644
+--- a/pkg/cache/cache.go
++++ b/pkg/cache/cache.go
+@@ -40,8 +40,8 @@ func (c *LRUCache[K, V]) Add(key K, value V) {
+ }
+ 
+ func (c *LRUCache[K, V]) Get(key K) (V, bool) {
+-	c.mtx.RLock()
+-	defer c.mtx.RUnlock()
++	c.mtx.Lock()
++	defer c.mtx.Unlock()
+ 	return c.lru.Get(key)
+ }
+ 
+diff --git a/pkg/cache/cache_test.go b/pkg/cache/cache_test.go
+index 062587bb5..7dbd4421c 100644
+--- a/pkg/cache/cache_test.go
++++ b/pkg/cache/cache_test.go
+@@ -14,6 +14,7 @@
+ package cache
+ 
+ import (
++	"sync"
+ 	"testing"
+ 	"time"
+ 
+@@ -158,3 +159,42 @@ func TestLRUCacheWithEvictionTTL(t *testing.T) {
+ 		t.Errorf("expected key3 to be evicted, but was still present")
+ 	}
+ }
++
++// Get moves the entry to the front of the LRU list, so concurrent Gets must
++// not share a read lock; a corrupted list panics on the next eviction.
++func TestLRUCachesConcurrentGetAndAdd(t *testing.T) {
++	type getAdder interface {
++		Get(key int) (int, bool)
++		Add(key, value int)
++	}
++	const size = 8
++	withEviction, err := NewLRUWithEviction[int, int](prometheus.NewRegistry(), size, func(int, int) {})
++	require.NoError(t, err)
++	caches := map[string]getAdder{
++		"LRUCache":                NewLRUCache[int, int](prometheus.NewRegistry(), size),
++		"LRUWithEviction":         withEviction,
++		"LRUCacheWithTTL":         NewLRUCacheWithTTL[int, int](prometheus.NewRegistry(), size, time.Hour),
++		"LRUCacheWithEvictionTTL": NewLRUCacheWithEvictionTTL[int, int](prometheus.NewRegistry(), size, time.Hour, func(int, int) {}),
++	}
++	for name, c := range caches {
++		t.Run(name, func(t *testing.T) {
++			for i := 0; i < size; i++ {
++				c.Add(i, i)
++			}
++			var wg sync.WaitGroup
++			for g := 0; g < 8; g++ {
++				wg.Add(1)
++				go func(g int) {
++					defer wg.Done()
++					for i := 0; i < 20000; i++ {
++						key := (g*31 + i) % (2 * size)
++						if _, ok := c.Get(key); !ok {
++							c.Add(key, i)
++						}
++					}
++				}(g)
++			}
++			wg.Wait()
++		})
++	}
++}
+diff --git a/pkg/cache/cache_with_eviction.go b/pkg/cache/cache_with_eviction.go
+index 40721f777..684bfe4f9 100644
+--- a/pkg/cache/cache_with_eviction.go
++++ b/pkg/cache/cache_with_eviction.go
+@@ -69,8 +69,8 @@ func (c *LRUWithEviction[K, V]) Add(key K, value V) {
+ 
+ // Get looks up a key's value from the cache.
+ func (c *LRUWithEviction[K, V]) Get(key K) (V, bool) {
+-	c.mtx.RLock()
+-	defer c.mtx.RUnlock()
++	c.mtx.Lock()
++	defer c.mtx.Unlock()
+ 	return c.lru.Get(key)
+ }
+ 
+diff --git a/pkg/cache/cache_with_ttl.go b/pkg/cache/cache_with_ttl.go
+index b1c4b6685..c8e0405dc 100644
+--- a/pkg/cache/cache_with_ttl.go
++++ b/pkg/cache/cache_with_ttl.go
+@@ -82,9 +82,9 @@ func (c *LRUCacheWithTTL[K, V]) Add(key K, value V) {
+ }
+ 
+ func (c *LRUCacheWithTTL[K, V]) Get(key K) (V, bool) {
+-	c.mtx.RLock()
++	c.mtx.Lock()
+ 	v, ok := c.lru.Get(key)
+-	c.mtx.RUnlock()
++	c.mtx.Unlock()
+ 	if !ok {
+ 		return v.value, false
+ 	}
+@@ -162,9 +162,9 @@ func (c *LRUCacheWithEvictionTTL[K, V]) Add(key K, value V) {
+ }
+ 
+ func (c *LRUCacheWithEvictionTTL[K, V]) Get(key K) (V, bool) {
+-	c.mtx.RLock()
++	c.mtx.Lock()
+ 	v, ok := c.lru.Get(key)
+-	c.mtx.RUnlock()
++	c.mtx.Unlock()
+ 	if !ok {
+ 		var zero V
+ 		return zero, false
+-- 
+2.53.0
+
