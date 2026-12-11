@@ -81,7 +81,7 @@ depends = ["publish:parca", "publish:parcagpu", "publish:parca-agent"]
 description = "Run the patched Parca unit tests for the packages the patches touch"
 dir = "third_party/parca"
 depends = ["patch:parca"]
-run = "go test -race ./pkg/clickhouse/... ./pkg/parcacol/... ./pkg/query/..."
+run = "go test -race ./pkg/cache/... ./pkg/clickhouse/... ./pkg/parcacol/... ./pkg/query/..."
 
 [tasks."test:parcagpu"]
 description = "Run the parcagpu unit and mock tests that need no GPU (needs Docker)"
