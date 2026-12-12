@@ -6,9 +6,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libbpf-dev linux-libc-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
+# Copies the whole tree first: go.mod may replace ebpf-profiler with the patched copy in ebpf-profiler/.
 COPY . .
+RUN go mod download
 RUN make probes-bpf
 ARG TARGETARCH
 ARG VERSION=dev
