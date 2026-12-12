@@ -1,0 +1,154 @@
+From 8626ca6e886c8d1a9fbe34a62aa9438d612a8f7d Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 06:56:28 +0000
+Subject: [PATCH] pkg/clickhouse: add a flag to skip creating the schema at
+ startup
+
+At startup the ClickHouse backend runs CREATE DATABASE IF NOT EXISTS
+and CREATE TABLE IF NOT EXISTS for a plain MergeTree table on the one
+server its address reaches. When the table is a Distributed table on a
+cluster, created on every server by other tooling, a server that does
+not have it yet, for example one being rebuilt, gets a local MergeTree
+table under the same name instead. Inserts and queries that reach that
+server then use the local table and skip the shared one, so identical
+queries return different results depending on which server answers.
+
+--clickhouse-skip-schema-creation makes the backend leave the database
+and table to whatever manages them; a missing table then fails inserts
+and queries with an error instead of silently splitting the data.
+---
+ pkg/clickhouse/client.go      | 18 +++++++++---
+ pkg/clickhouse/client_test.go | 53 +++++++++++++++++++++++++++++++++++
+ pkg/parca/parca.go            |  4 +++
+ 3 files changed, 71 insertions(+), 4 deletions(-)
+ create mode 100644 pkg/clickhouse/client_test.go
+
+diff --git a/pkg/clickhouse/client.go b/pkg/clickhouse/client.go
+index d96c7ac..65f8f31 100644
+--- a/pkg/clickhouse/client.go
++++ b/pkg/clickhouse/client.go
+@@ -30,6 +30,10 @@ type Config struct {
+ 	Password string
+ 	Table    string
+ 	Secure   bool
++	// SkipSchemaCreation leaves the database and table to be created outside Parca, such as a Distributed table over
++	// a cluster, where Parca's own CREATE TABLE IF NOT EXISTS would add a local MergeTree table on whichever server
++	// it reaches that lacks the table, so that server's inserts and queries would skip the shared table.
++	SkipSchemaCreation bool
+ }
+ 
+ // Client is a wrapper around the ClickHouse connection.
+@@ -61,9 +65,11 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
+ 	}
+ 
+ 	// Create database if it doesn't exist
+-	if err := conn.Exec(ctx, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s", cfg.Database)); err != nil {
+-		conn.Close()
+-		return nil, fmt.Errorf("failed to create database: %w", err)
++	if !cfg.SkipSchemaCreation {
++		if err := conn.Exec(ctx, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s", cfg.Database)); err != nil {
++			conn.Close()
++			return nil, fmt.Errorf("failed to create database: %w", err)
++		}
+ 	}
+ 
+ 	// Close the initial connection
+@@ -112,9 +118,13 @@ func (c *Client) FullTableName() string {
+ 	return fmt.Sprintf("%s.%s", c.cfg.Database, c.cfg.Table)
+ }
+ 
+-// EnsureSchema creates the table if it doesn't exist.
++// EnsureSchema creates the table if it doesn't exist, unless SkipSchemaCreation is set.
+ // Note: The database is already created in NewClient.
+ func (c *Client) EnsureSchema(ctx context.Context) error {
++	if c.cfg.SkipSchemaCreation {
++		return nil
++	}
++
+ 	// Create table using the schema definition
+ 	schema := CreateTableSQL(c.cfg.Database, c.cfg.Table)
+ 	if err := c.conn.Exec(ctx, schema); err != nil {
+diff --git a/pkg/clickhouse/client_test.go b/pkg/clickhouse/client_test.go
+new file mode 100644
+index 0000000..bfedec8
+--- /dev/null
++++ b/pkg/clickhouse/client_test.go
+@@ -0,0 +1,53 @@
++// Copyright 2024-2026 The Parca Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package clickhouse
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++// unreachableAddress refuses connections, so any statement the client sends fails.
++const unreachableAddress = "127.0.0.1:1"
++
++func TestSkipSchemaCreationSendsNoStatements(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++
++	client, err := NewClient(ctx, Config{
++		Address:            unreachableAddress,
++		Database:           "parca",
++		Table:              "stacktraces",
++		SkipSchemaCreation: true,
++	})
++	require.NoError(t, err)
++	defer client.Close()
++
++	require.NoError(t, client.EnsureSchema(ctx))
++}
++
++func TestSchemaCreationSendsStatements(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++
++	_, err := NewClient(ctx, Config{
++		Address:  unreachableAddress,
++		Database: "parca",
++		Table:    "stacktraces",
++	})
++	require.ErrorContains(t, err, "failed to create database")
++}
+diff --git a/pkg/parca/parca.go b/pkg/parca/parca.go
+index ec99d61..443fb42 100644
+--- a/pkg/parca/parca.go
++++ b/pkg/parca/parca.go
+@@ -184,6 +184,8 @@ type FlagsClickHouse struct {
+ 	Password string `kong:"help='ClickHouse password.',default='',env='PARCA_CLICKHOUSE_PASSWORD',hidden=''"`
+ 	Table    string `kong:"help='ClickHouse table name for profile data.',default='stacktraces',hidden=''"`
+ 	Secure   bool   `kong:"help='Use TLS for ClickHouse connection.',default='false',hidden=''"`
++
++	SkipSchemaCreation bool `kong:"help='Do not create the ClickHouse database and table at startup, for a schema managed outside Parca such as a distributed table on a cluster.',default='false',hidden=''"`
+ }
+ 
+ // FlagsHidden contains hidden flags intended only for debugging or experimental features.
+@@ -349,6 +351,8 @@ func Run(ctx context.Context, logger log.Logger, reg *prometheus.Registry, flags
+ 			Password: flags.Hidden.ClickHouse.Password,
+ 			Table:    flags.Hidden.ClickHouse.Table,
+ 			Secure:   flags.Hidden.ClickHouse.Secure,
++
++			SkipSchemaCreation: flags.Hidden.ClickHouse.SkipSchemaCreation,
+ 		})
+ 		if err != nil {
+ 			level.Error(logger).Log("msg", "failed to connect to ClickHouse", "err", err)
+-- 
+2.53.0
+
