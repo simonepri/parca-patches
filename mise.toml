@@ -92,7 +92,10 @@ run = "build/parcagpu/test.sh"
 description = "Run the patched parca-agent unit tests for the packages the patches touch"
 dir = "third_party/parca-agent"
 depends = ["patch:parca-agent"]
-run = "go test -race ./parcagpu/control/... ./reporter/metadata/..."
+run = [
+  "go test -race ./parcagpu/control/... ./reporter/metadata/...",
+  "cd ebpf-profiler && go test -race ./processmanager/...",
+]
 
 [tasks.test]
 description = "Run all patched unit tests"

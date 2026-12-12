@@ -1,0 +1,188 @@
+From c96017e9b59f87bf2e0b8ae6c5b036b390ee0097 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Sat, 12 Dec 2026 06:57:34 +0000
+Subject: [PATCH] fix: release executables of a failed maps read to stop
+ filling the unwind maps
+
+SynchronizeProcess loads every new executable mapping it reads from
+/proc/PID/maps, taking a reference on the executable, and records the
+mappings only after the read succeeds. When the read fails partway, as it
+does with ESRCH when the process is reaped while the agent reads its maps,
+the mappings are discarded but the references are not, so those
+executables are never unloaded. On hosts with many short-lived processes
+the stack delta maps fill up, and every executable loaded afterwards fails
+with "key too big for map", which also skips its interpreter and USDT
+probe setup.
+
+Drop the references for the new mappings of a read that is discarded.
+---
+ processmanager/mappingrelease_test.go | 136 ++++++++++++++++++++++++++
+ processmanager/processinfo.go         |   9 ++
+ 2 files changed, 145 insertions(+)
+ create mode 100644 processmanager/mappingrelease_test.go
+
+diff --git a/processmanager/mappingrelease_test.go b/processmanager/mappingrelease_test.go
+new file mode 100644
+index 00000000..acf239d4
+--- /dev/null
++++ b/processmanager/mappingrelease_test.go
+@@ -0,0 +1,136 @@
++package processmanager
++
++import (
++	"debug/elf"
++	"io/fs"
++	"os"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	"go.opentelemetry.io/ebpf-profiler/host"
++	"go.opentelemetry.io/ebpf-profiler/interpreter/interpreterconfig"
++	"go.opentelemetry.io/ebpf-profiler/libpf"
++	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
++	"go.opentelemetry.io/ebpf-profiler/nativeunwind"
++	sdtypes "go.opentelemetry.io/ebpf-profiler/nativeunwind/stackdeltatypes"
++	pmebpf "go.opentelemetry.io/ebpf-profiler/processmanager/ebpfapi"
++	"go.opentelemetry.io/ebpf-profiler/process"
++	"go.opentelemetry.io/ebpf-profiler/times"
++)
++
++// pageCountingEbpfHandler counts the stack delta pages currently in the eBPF map.
++type pageCountingEbpfHandler struct {
++	testEbpfHandler
++	pages int
++}
++
++func (h *pageCountingEbpfHandler) UpdateExeIDToStackDeltas(
++	host.FileID, []pmebpf.StackDeltaEBPF,
++) (uint16, error) {
++	return 1, nil
++}
++
++func (h *pageCountingEbpfHandler) UpdateStackDeltaPages(_ host.FileID, numDeltasPerPage []uint16,
++	_ uint16, _ uint64,
++) error {
++	h.pages += len(numDeltasPerPage)
++	return nil
++}
++
++func (h *pageCountingEbpfHandler) DeleteStackDeltaPage(host.FileID, uint64) error {
++	h.pages--
++	return nil
++}
++
++// oneBlockDeltaProvider returns the same stack deltas for every file.
++type oneBlockDeltaProvider struct{}
++
++func (oneBlockDeltaProvider) GetIntervalDataForFile(*pfelf.Reference) (*sdtypes.IntervalData, error) {
++	data := &sdtypes.IntervalData{}
++	data.Add(sdtypes.BasicBlock{
++		Start:  0x1000,
++		End:    0x2000,
++		Deltas: sdtypes.StackDeltaArray{{Offset: 0, Info: sdtypes.UnwindInfoStop}},
++	})
++	return data, nil
++}
++
++func (oneBlockDeltaProvider) GetAndResetStatistics() nativeunwind.Statistics {
++	return nativeunwind.Statistics{}
++}
++
++// exitingProcess is a process whose /proc/PID/maps read fails with iterErr after it has
++// returned its mappings, as a read does when the process is reaped mid-read.
++type exitingProcess struct {
++	testProcess
++	elfPath string
++	iterErr error
++}
++
++func (p *exitingProcess) IterateMappings(callback func(process.RawMapping) bool) (uint32, error) {
++	for _, m := range p.mappings {
++		if !callback(m) {
++			return 0, process.ErrCallbackStopped
++		}
++	}
++	return 0, p.iterErr
++}
++
++func (p *exitingProcess) OpenMappingFile(*process.RawMapping) (fs.File, error) {
++	return os.Open(p.elfPath)
++}
++
++func (p *exitingProcess) CalculateMappingFileID(*process.RawMapping) (libpf.FileID, error) {
++	return libpf.NewFileID(0x1234, 0x5678), nil
++}
++
++func TestSynchronizeProcessReleasesExecutablesOfAFailedMappingsRead(t *testing.T) {
++	elfPath, err := os.Executable()
++	require.NoError(t, err)
++
++	for name, iterErr := range map[string]error{
++		"read completes, process exits later": nil,
++		"process reaped mid-read": &os.PathError{Op: "read", Path: "/proc/123/maps",
++			Err: syscall.ESRCH},
++		"main thread exited, other thread unreadable": process.ErrNoMappings,
++	} {
++		t.Run(name, func(t *testing.T) {
++			ebpf := &pageCountingEbpfHandler{}
++			pm, err := New(t.Context(), Config{
++				InterpretersConfig:    interpreterconfig.NoInterpreters(),
++				MonitorInterval:       time.Hour,
++				ExecutableUnloadDelay: time.Hour,
++				EbpfHandler:           ebpf,
++				StackDeltaProvider:    oneBlockDeltaProvider{},
++				IncludeEnvVars:        libpf.Set[string]{},
++			})
++			require.NoError(t, err)
++
++			pm.SynchronizeProcess(&exitingProcess{
++				testProcess: testProcess{
++					pid: 123,
++					mappings: []process.RawMapping{{
++						Vaddr:  0x1000,
++						Length: 0x1000,
++						Flags:  elf.PF_R | elf.PF_X,
++						Device: 1,
++						Inode:  2,
++						Path:   elfPath,
++					}},
++				},
++				elfPath: elfPath,
++				iterErr: iterErr,
++			})
++			require.Equal(t, 1, ebpf.pages, "the mapping's stack deltas were not loaded")
++
++			pm.processPIDExit(123)
++			pm.ProcessedUntil(times.GetKTime())
++			require.NoError(t, pm.eim.CleanupUnused(0))
++			require.Zero(t, ebpf.pages,
++				"stack delta pages of a mapping from a failed read stay in the eBPF map")
++		})
++	}
++}
+diff --git a/processmanager/processinfo.go b/processmanager/processinfo.go
+index 0ae058a6..407ba4e3 100644
+--- a/processmanager/processinfo.go
++++ b/processmanager/processinfo.go
+@@ -751,6 +751,15 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+ 	elapsed := time.Since(start)
+ 	pm.mappingStats.numProcParseErrors.Add(numParseErrors)
+ 
++	if err != nil && !errors.Is(err, process.ErrCallbackStopped) {
++		// newFrameMapping took a reference on the executable of each new mapping,
++		// but the branches below discard this read, so nothing would ever drop
++		// those references and the executables would stay in the eBPF maps.
++		for _, m := range mpAdd {
++			pm.eim.DecRef(host.FileIDFromLibpf(m.FrameMapping.Value().File.Value().FileID))
++		}
++	}
++
+ 	if err != nil {
+ 		switch {
+ 		case errors.Is(err, process.ErrCallbackStopped):
+-- 
+2.53.0
+

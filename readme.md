@@ -57,7 +57,15 @@ Patches marked pending fix problems whose upstream issues and pull requests are 
 
 ### parca-agent
 
-No patches: the image builds a pinned upstream `main` commit, because upstream publishes images only for releases and the fixes we need (such as [parca-dev/parca-agent#3294](https://github.com/parca-dev/parca-agent/pull/3294)) are merged but not yet released. Once a release includes them, deployments can switch to upstream's image.
+The image builds a pinned upstream `main` commit, because upstream publishes images only for releases and the fixes we need (such as [parca-dev/parca-agent#3294](https://github.com/parca-dev/parca-agent/pull/3294)) are merged but not yet released. Once a release includes them, deployments can switch to upstream's image.
+
+Patches in `patches/parca-agent/ebpf-profiler` apply to a copy of the [parca-dev/opentelemetry-ebpf-profiler](https://github.com/parca-dev/opentelemetry-ebpf-profiler) module that parca-agent's `go.mod` pins, and `go.mod` then builds that copy.
+
+Patches marked pending fix problems whose upstream issues and pull requests are not open yet; they will be replaced by the upstream pull requests once those exist.
+
+| Patch | Upstream | Fixes |
+| --- | --- | --- |
+| [`ebpf-profiler/0001`](patches/parca-agent/ebpf-profiler/0001-fix-release-executables-of-a-failed-maps-read-to-stop-filling-the-unwind-maps.patch) | pending | A process reaped while the agent reads its `/proc/PID/maps` keeps a reference on every executable read so far, so those executables never unload and the stack delta maps fill up; every executable loaded afterwards fails with `key too big for map` and gets no interpreter or USDT probes, such as parcagpu's ([parca-dev/parca-agent#3290](https://github.com/parca-dev/parca-agent/issues/3290)) |
 
 ## Images
 
