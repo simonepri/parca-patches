@@ -1,0 +1,1075 @@
+From 4b8d103b2271442b6699e5200fce1c3973124fcc Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 09:02:28 +0000
+Subject: [PATCH] fix: drop stale cuda graph kernel records to stop inflating
+ graph kernel time
+
+CUPTI times a graph's kernel nodes in slots that keep the first start
+and the latest end until it collects them at the graph's next launch
+made with kernel activity on, and launches made with it off still move
+the end. With kernel activity in windows, the records of a graph launch
+made in a window therefore end at the end of the graph's last launch
+between windows: a 0.2 ms kernel came out at 185 to 554 ms, and the
+kernel_executed records of a process replaying 256 graphs summed to 145
+times the true time of those kernels. Parca's gpu_kernel_time showed
+more GPU time than wall time for CUDA graph workloads.
+
+Track the last recorded launch of each graph exec. A launch of the exec
+with kernel activity off makes it stale, and its records are dropped
+before kernel_executed and kernel_stats. The next launch of a graph
+whose last recorded launch is sampled opens a kernel activity window,
+so sampled launches keep their records. kernel_stats scale kernel and
+graph launches apart, counting only graph launches whose records are
+kept. test_graph_launches simulates CUPTI's graph timing under windows
+and checks that kept records are exact and that kernel_stats estimates
+are within 10% for eager, one-graph, many-graph and compile-like runs.
+---
+ CMakeLists.txt               |  18 +++
+ README.md                    |   3 +-
+ src/cupti.cpp                |  72 ++++++++-
+ src/graph_launches.cpp       |  98 ++++++++++++
+ src/graph_launches.h         |  76 +++++++++
+ src/kernel_activity.cpp      |  33 +++-
+ src/kernel_activity.h        |  70 +++++++--
+ src/kernel_stats.cpp         |  75 ++++++---
+ src/kernel_stats.h           |   5 +-
+ test/test_graph_launches.cpp | 288 +++++++++++++++++++++++++++++++++++
+ 10 files changed, 696 insertions(+), 42 deletions(-)
+ create mode 100644 src/graph_launches.cpp
+ create mode 100644 src/graph_launches.h
+ create mode 100644 test/test_graph_launches.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 85f4758..355f7bd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -125,6 +125,7 @@ add_library(parcagpucupti SHARED
+     src/correlation_filter.cpp
+     src/device_info.cpp
+     src/env_config.cpp
++    src/graph_launches.cpp
+     src/kernel_activity.cpp
+     src/kernel_stats.cpp
+     src/log.cpp
+@@ -331,6 +332,21 @@ if(BUILD_TESTS)
+         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+     )
+ 
++    # Graph launch staleness and kernel_stats scale unit test: CUPTI's graph
++    # timing simulated on a fake clock.
++    add_executable(test_graph_launches
++        test/test_graph_launches.cpp
++        src/graph_launches.cpp
++        src/kernel_activity.cpp
++    )
++    target_include_directories(test_graph_launches PRIVATE
++        ${CMAKE_CURRENT_SOURCE_DIR}/src
++    )
++    target_link_libraries(test_graph_launches pthread)
++    set_target_properties(test_graph_launches PROPERTIES
++        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
++    )
++
+     # ---- CTest registration ------------------------------------------------
+     #
+     # Labels select what runs where:
+@@ -388,6 +404,8 @@ if(BUILD_TESTS)
+         COMMAND setarch -R ${PARCAGPU_TEST_BIN}/test_gate)
+     parcagpu_test(kernel-activity LABELS unit
+         COMMAND setarch -R ${PARCAGPU_TEST_BIN}/test_kernel_activity)
++    parcagpu_test(graph-launches LABELS unit
++        COMMAND ${PARCAGPU_TEST_BIN}/test_graph_launches)
+ 
+     # mock
+     parcagpu_test(cupti-prof LABELS mock
+diff --git a/README.md b/README.md
+index a8d6a5d..32186b0 100644
+--- a/README.md
++++ b/README.md
+@@ -73,7 +73,7 @@ variable or an invalid value is logged as a warning (see [Logging](#logging)).
+ |---|---|---|
+ | `PARCAGPU_RATE_LIMIT` | 100 / GPUs | Kernel launches per second per thread that reach the probes (token bucket). Split across the machine's GPUs (`/proc/driver/nvidia/gpus`, not only those the process sees), so with a launching thread per GPU the machine sends about 100/s: 12.5 per thread on 8 GPUs. |
+ | `PARCAGPU_GRAPH_RATE_LIMIT` | 20 / GPUs | The same for graph launches (`cuGraphLaunch`, `cudaGraphLaunch`), from a separate bucket, so graph replays can't flood the probes and eager bursts can't starve graphs. |
+-| `PARCAGPU_KERNEL_ACTIVITY_WINDOW_MS` | 10 | CUPTI kernel activity, which times kernels for `kernel_executed`, `activity_batch` and `kernel_stats`, adds about 3 µs of host time to every kernel launch. So it is on only in windows this long, a gap apart, and the rate limits above sample launches in the windows. A window lasts until it has seen 64 launches, so a process that launches rarely keeps it on. `kernel_stats` then cover the windows, scaled up (`KERNEL_STATS_FLAG_SAMPLED`). Kernel activity is off while no consumer is attached to `cuda_correlation`, and while PC sampling is enabled. |
++| `PARCAGPU_KERNEL_ACTIVITY_WINDOW_MS` | 10 | CUPTI kernel activity, which times kernels for `kernel_executed`, `activity_batch` and `kernel_stats`, adds about 3 µs of host time to every kernel launch. So it is on only in windows this long, a gap apart, and the rate limits above sample launches in the windows. A window lasts until it has seen 64 launches, so a process that launches rarely keeps it on. CUPTI collects a graph's kernel times only at its next launch with kernel activity on, and launches with it off move their end, so a graph launch whose graph is next launched between windows is dropped, and the next launch of a graph whose last recorded launch is sampled opens a window. `kernel_stats` then cover the windows, scaled up (`KERNEL_STATS_FLAG_SAMPLED`), kernel and graph launches apart. Kernel activity is off while no consumer is attached to `cuda_correlation`, and while PC sampling is enabled. |
+ | `PARCAGPU_KERNEL_ACTIVITY_GAP_MS` | 90 | The gap between kernel activity windows. 0 keeps kernel activity on for every launch, with exact `kernel_stats`. |
+ | `PARCAGPU_PC_SAMPLING_RATE` | unset | Set to enable PC sampling: target samples per second, reached by adjusting each window's dice-roll probability. 0 enables it at a fixed probability. Needs access to the GPU performance counters: CAP_SYS_ADMIN, or the driver loaded with `NVreg_RestrictProfilingToAdminUsers=0`; without it parcagpu keeps PC sampling off. |
+ | `PARCAGPU_SAMPLING_FACTOR` | 20 | PC sampling period, 2^factor cycles per SM, 5-31. Applied instead of CUPTI's per-GPU default (10 on a GB10). |
+@@ -293,6 +293,7 @@ src/
+   pc_gate.cpp         PC sampling gate
+   agent_ctl.cpp       Control from parca-agent; schema in parcagpu_ctl.h
+   procctl.h           Vendored procctl (process side)
++  graph_launches.cpp  Graph launches whose kernel records are stale
+   kernel_activity.cpp Kernel activity windows
+   kernel_stats.cpp    kernel_stats probe
+   device_info.cpp     device_info probe
+diff --git a/src/cupti.cpp b/src/cupti.cpp
+index 949f18d..dde670d 100644
+--- a/src/cupti.cpp
++++ b/src/cupti.cpp
+@@ -29,6 +29,7 @@
+ #include "correlation_filter.h"
+ #include "device_info.h"
+ #include "env_config.h"
++#include "graph_launches.h"
+ #include "kernel_activity.h"
+ #include "kernel_stats.h"
+ #include "log.h"
+@@ -77,6 +78,32 @@ static const char *cuptiResultName(CUptiResult r) {
+ // Global correlation tracking instances
+ static CorrelationFilter g_correlationFilter;
+ static GraphCorrelationMap g_graphCorrelationMap;
++static GraphLaunches g_graphLaunches;
++
++// The graph exec a graph launch callback launches, or 0 for any other call.
++// The driver and runtime launch APIs both take it first.
++static uint64_t launchedGraphExec(CUpti_CallbackDomain domain,
++                                  CUpti_CallbackId cbid,
++                                  const CUpti_CallbackData *cbdata) {
++  if (!cbdata->functionParams)
++    return 0;
++  const bool graphLaunch =
++      domain == CUPTI_CB_DOMAIN_DRIVER_API
++          ? (cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch ||
++             cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz)
++          : domain == CUPTI_CB_DOMAIN_RUNTIME_API &&
++                (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_v10000 ||
++                 cbid == CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_ptsz_v10000);
++  if (!graphLaunch)
++    return 0;
++  if (domain == CUPTI_CB_DOMAIN_DRIVER_API)
++    return reinterpret_cast<uint64_t>(
++        static_cast<const cuGraphLaunch_params *>(cbdata->functionParams)
++            ->hGraph);
++  return reinterpret_cast<uint64_t>(
++      static_cast<const cudaGraphLaunch_v10000_params *>(cbdata->functionParams)
++          ->graphExec);
++}
+ static std::atomic<uint32_t> g_bufferCycle{0};
+ 
+ // Thread-local tracking: store correlation ID from runtime ENTER
+@@ -1523,6 +1550,7 @@ private:
+     CUpti_Activity *record = nullptr;
+     int recordCount = 0;
+     int filteredCount = 0;
++    int staleCount = 0;
+ 
+     // Batch probe: collect pointers to activity records and pass them to
+     // BPF/USDT every ACTIVITY_BATCH_SIZE records. Stack-allocated array
+@@ -1557,6 +1585,13 @@ private:
+       case CUPTI_ACTIVITY_KIND_KERNEL: {
+         auto *k = reinterpret_cast<CUpti_ActivityKernel5 *>(record);
+ 
++        // Records of a graph launch that ran while a later launch of the
++        // same graph ran with kernel activity off end too late: drop them.
++        if (k->graphId != 0 && g_graphLaunches.isStale(k->correlationId)) {
++          staleCount++;
++          break;
++        }
++
+         // Count every execution, sampled or not, before the filter below
+         // drops the launches the rate limiter skipped.
+         kernel_stats::record(k);
+@@ -1631,9 +1666,13 @@ private:
+     kernel_stats::maybeEmit(/*force=*/false);
+ 
+     PLOG_TRACE(kLogComponent,
+-               "Processed %d activity records (%d filtered) from "
++               "Processed %d activity records (%d filtered, %d stale) from "
+                "buffer %p",
+-               recordCount, filteredCount, buffer);
++               recordCount, filteredCount, staleCount, buffer);
++    if (staleCount > 0)
++      PLOG_DEBUG(kLogComponent,
++                 "dropped %d stale graph kernel records (%zu stale launches)",
++                 staleCount, g_graphLaunches.staleCount());
+ 
+     // Reset to 0 rather than decrement - one API callback can produce N
+     // activities so decrementing by recordCount can cause underflow
+@@ -1847,11 +1886,23 @@ private:
+           // runtime one has the runtime call's correlation ID).
+           if (!isBlocking) {
+             auto &activity = kernel_activity::global();
++            const bool capturing =
++                g_streamCaptures.load(std::memory_order_relaxed) > 0;
++            // A graph whose last recorded launch is sampled: record this
++            // launch too, so that the sampled one's records stay correct.
++            if (!capturing && profiler.kernelActivityEnabled) {
++              const uint64_t exec = launchedGraphExec(domain, cbid, cbdata);
++              if (exec && g_graphLaunches.needsRecording(exec))
++                activity.openWindow(coarseNowNs(), kernelActivityInputs());
++            }
+             // No change during a stream capture: CUPTI may make driver calls
+             // that a capture forbids, and captured launches don't run.
+             activity.onCall(
+                 coarseNowNs(), isKernelLaunchCb, kernelActivityInputs(),
+-                g_streamCaptures.load(std::memory_order_relaxed) > 0);
++                capturing,
++                isKernelLaunchCb &&
++                    (cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch ||
++                     cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz));
+             if (domain == CUPTI_CB_DOMAIN_RUNTIME_API ||
+                 correlationId != runtimeEnterCorrelationId)
+               launchEnterEpoch = activity.epoch();
+@@ -1960,6 +2011,20 @@ private:
+           return;
+         }
+ 
++        // Every graph launch, sampled or not: one made with kernel activity
++        // off makes the graph's last recorded launch stale (its records end
++        // late, see graph_launches.h); drop those and count the launch as
++        // not recorded for kernel_stats.
++        if (domain == CUPTI_CB_DOMAIN_DRIVER_API &&
++            profiler.kernelActivityEnabled) {
++          const uint64_t exec = launchedGraphExec(domain, cbid, cbdata);
++          if (exec && g_graphLaunches.onLaunch(
++                          exec, correlationId,
++                          kernel_activity::global().recorded(launchEnterEpoch),
++                          coarseNowNs()))
++            kernel_activity::global().dropRecordedGraph();
++        }
++
+         // Skip correlation/rate-limiter work when no profiler is attached.
+         if (!PARCAGPU_CUDA_CORRELATION_ENABLED())
+           return;
+@@ -2048,6 +2113,7 @@ private:
+         // activity off) has none to match.
+         if (recorded && isGraphLaunch) {
+           g_graphCorrelationMap.insert(correlationId);
++          g_graphLaunches.markSampled(correlationId);
+           PLOG_TRACE(kLogComponent, "Inserted correlationId=%u into graph map",
+                      correlationId);
+         } else if (recorded) {
+diff --git a/src/graph_launches.cpp b/src/graph_launches.cpp
+new file mode 100644
+index 0000000..83817d9
+--- /dev/null
++++ b/src/graph_launches.cpp
+@@ -0,0 +1,98 @@
++// Copyright 2026 The Parca Authors
++// SPDX-License-Identifier: Apache-2.0
++
++#include "graph_launches.h"
++
++#include <algorithm>
++#include <vector>
++
++namespace parcagpu {
++
++namespace {
++
++constexpr uint64_t kExpirePeriodNs = 1'000'000'000ULL;
++
++// Drops entries older than cutoff, then the oldest half if still too many.
++template <typename Map, typename Ns>
++void trim(Map &m, uint64_t cutoff, size_t max, Ns ns) {
++  for (auto it = m.begin(); it != m.end();)
++    it = ns(it->second) < cutoff ? m.erase(it) : std::next(it);
++  if (m.size() <= max)
++    return;
++  std::vector<uint64_t> times;
++  times.reserve(m.size());
++  for (const auto &e : m)
++    times.push_back(ns(e.second));
++  auto mid = times.begin() + times.size() / 2;
++  std::nth_element(times.begin(), mid, times.end());
++  const uint64_t keepFrom = *mid;
++  for (auto it = m.begin(); it != m.end();)
++    it = ns(it->second) < keepFrom ? m.erase(it) : std::next(it);
++}
++
++} // namespace
++
++bool GraphLaunches::onLaunch(uint64_t exec, uint32_t correlationId,
++                             bool recorded, uint64_t now) {
++  std::lock_guard<std::mutex> lock(mu_);
++  expireLocked(now);
++  auto it = pending_.find(exec);
++  if (it != pending_.end())
++    execOf_.erase(it->second.correlationId);
++  if (recorded) {
++    // This launch collects the previous recorded one's records, which are
++    // then correct: no launch with kernel activity off came in between.
++    pending_[exec] = Pending{correlationId, now, false};
++    execOf_[correlationId] = exec;
++    return false;
++  }
++  if (it == pending_.end())
++    return false;
++  stale_[it->second.correlationId] = now;
++  pending_.erase(it);
++  return true;
++}
++
++void GraphLaunches::markSampled(uint32_t correlationId) {
++  std::lock_guard<std::mutex> lock(mu_);
++  auto e = execOf_.find(correlationId);
++  if (e == execOf_.end())
++    return;
++  auto it = pending_.find(e->second);
++  if (it != pending_.end() && it->second.correlationId == correlationId)
++    it->second.sampled = true;
++}
++
++bool GraphLaunches::needsRecording(uint64_t exec) const {
++  std::lock_guard<std::mutex> lock(mu_);
++  auto it = pending_.find(exec);
++  return it != pending_.end() && it->second.sampled;
++}
++
++bool GraphLaunches::isStale(uint32_t correlationId) const {
++  std::lock_guard<std::mutex> lock(mu_);
++  return stale_.count(correlationId) != 0;
++}
++
++size_t GraphLaunches::staleCount() const {
++  std::lock_guard<std::mutex> lock(mu_);
++  return stale_.size();
++}
++
++void GraphLaunches::expireLocked(uint64_t now) {
++  if (now - lastExpireNs_ < kExpirePeriodNs && pending_.size() <= kMaxEntries &&
++      stale_.size() <= kMaxEntries)
++    return;
++  lastExpireNs_ = now;
++  const uint64_t cutoff = now > kKeepNs ? now - kKeepNs : 0;
++  trim(pending_, cutoff, kMaxEntries, [](const Pending &p) { return p.ns; });
++  trim(stale_, cutoff, kMaxEntries, [](uint64_t ns) { return ns; });
++  for (auto it = execOf_.begin(); it != execOf_.end();) {
++    auto p = pending_.find(it->second);
++    it = p == pending_.end() || p->second.correlationId != it->first
++             ? execOf_.erase(it)
++             : std::next(it);
++  }
++}
++
++} // namespace parcagpu
+diff --git a/src/graph_launches.h b/src/graph_launches.h
+new file mode 100644
+index 0000000..84de674
+--- /dev/null
++++ b/src/graph_launches.h
+@@ -0,0 +1,76 @@
++// Copyright 2026 The Parca Authors
++// SPDX-License-Identifier: Apache-2.0
++
++#ifndef PARCAGPU_GRAPH_LAUNCHES_H_
++#define PARCAGPU_GRAPH_LAUNCHES_H_
++
++#include <cstdint>
++#include <mutex>
++#include <unordered_map>
++
++namespace parcagpu {
++
++// Finds graph launches whose CUPTI kernel records will carry a wrong end.
++//
++// CUPTI times the kernel nodes of an instantiated graph in per-node slots
++// that keep the earliest start and the latest end of every execution until
++// it collects them, which it does at the graph's next launch made with
++// kernel activity on. A launch made with kernel activity off still runs the
++// timed graph and moves the slots' end, but collects nothing. So when kernel
++// activity is turned off between two launches of a graph (kernel activity
++// windows, PC sampling), the records of the last launch made with it on end
++// at the end of the graph's last launch made with it off: a 0.2 ms kernel
++// can come out at hundreds of milliseconds.
++//
++// The records of a launch are correct only if the graph's next launch is
++// also made with kernel activity on (or never comes). onLaunch() tracks the
++// last recorded launch of each graph exec; when the exec is launched with
++// kernel activity off, that launch becomes stale, and isStale() then drops
++// its records before they reach kernel_executed and kernel_stats.
++class GraphLaunches {
++public:
++  // How long a stale launch is remembered: its records arrive at the graph's
++  // next recorded launch, which can be any time later. Also how long an
++  // exec that isn't launched again is tracked.
++  static constexpr uint64_t kKeepNs = 600'000'000'000ULL;
++  // Bound on either map; past it, the oldest half is dropped.
++  static constexpr size_t kMaxEntries = 1 << 16;
++
++  // A launch of exec with this correlation id at now, made with kernel
++  // activity on for all of it (recorded) or not. Returns true if it made an
++  // earlier recorded launch stale, whose records must then be dropped.
++  bool onLaunch(uint64_t exec, uint32_t correlationId, bool recorded,
++                uint64_t now);
++
++  // The launch with this correlation id is sampled (kernel_executed): keep
++  // its records by recording the graph's next launch (needsRecording).
++  void markSampled(uint32_t correlationId);
++
++  // Whether exec's last recorded launch is sampled and still waiting for
++  // the next recorded launch to collect its records: then this launch must
++  // be recorded (kernel_activity::Switch::openWindow).
++  bool needsRecording(uint64_t exec) const;
++
++  // Whether the records of the launch with this correlation id are stale.
++  bool isStale(uint32_t correlationId) const;
++
++  size_t staleCount() const;
++
++private:
++  void expireLocked(uint64_t now);
++
++  struct Pending {
++    uint32_t correlationId;
++    uint64_t ns;
++    bool sampled;
++  };
++  mutable std::mutex mu_;
++  std::unordered_map<uint64_t, Pending> pending_; // exec -> last recorded
++  std::unordered_map<uint32_t, uint64_t> stale_;  // correlation id -> ns
++  std::unordered_map<uint32_t, uint64_t> execOf_; // pending id -> exec
++  uint64_t lastExpireNs_ = 0;
++};
++
++} // namespace parcagpu
++
++#endif // PARCAGPU_GRAPH_LAUNCHES_H_
+diff --git a/src/kernel_activity.cpp b/src/kernel_activity.cpp
+index cb5d9d3..4822b23 100644
+--- a/src/kernel_activity.cpp
++++ b/src/kernel_activity.cpp
+@@ -19,11 +19,19 @@ Switch::Shard &Switch::shard() {
+   return shards_[index];
+ }
+ 
++uint64_t Switch::recordedLaunches() const {
++  const Launches l = launches();
++  return l.recorded + l.graphRecorded;
++}
++
+ Switch::Launches Switch::launches() const {
+   Launches l;
+   for (const auto &s : shards_) {
+     l.all += s.all.load(std::memory_order_relaxed);
+     l.recorded += s.recorded.load(std::memory_order_relaxed);
++    l.graphAll += s.graphAll.load(std::memory_order_relaxed);
++    l.graphRecorded += s.graphRecorded.load(std::memory_order_relaxed);
++    l.graphDropped += s.graphDropped.load(std::memory_order_relaxed);
+   }
+   return l;
+ }
+@@ -68,7 +76,7 @@ void Switch::decideLocked(uint64_t now, Inputs in) {
+   if (!windowed_ && on) {
+     // Windows just started: this is one.
+     windowStart_ = now;
+-    windowLaunches_ = launches().recorded;
++    windowLaunches_ = recordedLaunches();
+   }
+   windowed_ = true;
+   if (on) {
+@@ -76,7 +84,7 @@ void Switch::decideLocked(uint64_t now, Inputs in) {
+       nextNs_.store(windowStart_ + windowNs_, std::memory_order_relaxed);
+       return;
+     }
+-    if (launches().recorded - windowLaunches_ < kMinWindowLaunches) {
++    if (recordedLaunches() - windowLaunches_ < kMinWindowLaunches) {
+       nextNs_.store(now + kRecheckNs, std::memory_order_relaxed);
+       return;
+     }
+@@ -99,11 +107,30 @@ void Switch::decideLocked(uint64_t now, Inputs in) {
+   nextNs_.store(now + windowNs_, std::memory_order_relaxed);
+ }
+ 
++void Switch::openWindow(uint64_t now, Inputs in) {
++  std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
++  if (!lock.owns_lock())
++    return;
++  if (dead_ || holds_ > 0 || !in.consumer || !windowed_ ||
++      pack(in) != inputs_.load(std::memory_order_relaxed))
++    return; // off for another reason than a gap, or about to change
++  if (epoch_.load(std::memory_order_relaxed) & 1) {
++    // On: start the window over, so that it doesn't close on this launch.
++    windowStart_ = now;
++    windowLaunches_ = recordedLaunches();
++  } else {
++    if (!turnOnLocked(now))
++      return;
++    inGap_ = false;
++  }
++  nextNs_.store(now + windowNs_, std::memory_order_relaxed);
++}
++
+ bool Switch::turnOnLocked(uint64_t now) {
+   if (!set_(true))
+     return false;
+   windowStart_ = now;
+-  windowLaunches_ = launches().recorded;
++  windowLaunches_ = recordedLaunches();
+   // After cuptiActivityEnable: a launch that reads the new (odd) epoch at
+   // its ENTER is recorded.
+   epoch_.fetch_add(1, std::memory_order_seq_cst);
+diff --git a/src/kernel_activity.h b/src/kernel_activity.h
+index 545ebf6..5630d1d 100644
+--- a/src/kernel_activity.h
++++ b/src/kernel_activity.h
+@@ -59,21 +59,33 @@ public:
+ 
+   // At the ENTER of every launch API callback: makes any change that is due
+   // (unless frozen: while a stream capture is in progress) and, for a launch
+-  // (the driver launch, once per launch), counts it with the state it will
+-  // run with. now is a coarse clock (coarseNowNs). A few relaxed loads and
+-  // two increments of this thread's counters when nothing is due.
+-  void onCall(uint64_t now, bool launch, Inputs in, bool frozen = false) {
++  // (the driver launch, once per launch; graph for a graph launch), counts it
++  // with the state it will run with. now is a coarse clock (coarseNowNs). A
++  // few relaxed loads and two increments of this thread's counters when
++  // nothing is due.
++  void onCall(uint64_t now, bool launch, Inputs in, bool frozen = false,
++              bool graph = false) {
+     if (!frozen && (now >= nextNs_.load(std::memory_order_relaxed) ||
+                     pack(in) != inputs_.load(std::memory_order_relaxed)))
+       update(now, in);
+     if (launch) {
+       Shard &s = shard();
+-      s.all.fetch_add(1, std::memory_order_relaxed);
+-      if (epoch_.load(std::memory_order_relaxed) & 1)
+-        s.recorded.fetch_add(1, std::memory_order_relaxed);
++      const bool on = epoch_.load(std::memory_order_relaxed) & 1;
++      (graph ? s.graphAll : s.all).fetch_add(1, std::memory_order_relaxed);
++      if (on)
++        (graph ? s.graphRecorded : s.recorded)
++            .fetch_add(1, std::memory_order_relaxed);
+     }
+   }
+ 
++  // Opens a window now if kernel activity is off between windows, or starts
++  // the open one over (not when held or without a consumer): for a graph
++  // launch that must be recorded
++  // so that an earlier sampled launch of the graph keeps its records (see
++  // graph_launches.h). Call at the launch's ENTER, before onCall. Never
++  // waits: if another thread is deciding, nothing happens.
++  void openWindow(uint64_t now, Inputs in);
++
+   // Counts every change; odd while kernel activity is on. Read at a launch's
+   // ENTER, then passed to recorded() at its EXIT.
+   uint64_t epoch() const { return epoch_.load(std::memory_order_seq_cst); }
+@@ -95,19 +107,57 @@ public:
+   // Off for good (process exit). Does not call set: the caller disables.
+   void shutdown();
+ 
+-  // Launches since init, and those of them made with kernel activity on.
++  // A recorded graph launch whose kernel records turned out wrong and are
++  // dropped (see graph_launches.h): kernel_stats then scale graph kernels up
++  // by the graph launches whose records they count.
++  void dropRecordedGraph() {
++    shard().graphDropped.fetch_add(1, std::memory_order_relaxed);
++  }
++
++  // Launches since init, and those of them made with kernel activity on:
++  // kernel launches, and graph launches (of which dropped had their records
++  // dropped).
+   struct Launches {
+     uint64_t all = 0;
+     uint64_t recorded = 0;
++    uint64_t graphAll = 0;
++    uint64_t graphRecorded = 0;
++    uint64_t graphDropped = 0;
+   };
+   Launches launches() const;
+ 
++  // How much to scale up counts of the kernel records that arrived between
++  // two launches() readings: launches over those whose records count, for
++  // kernel launches (eager) and graph launches (graph) apart, as kernel
++  // activity windows record both alike but stale graph launches are dropped
++  // (and a graph launch runs many kernels). 1 when every launch counts; 0
++  // when none of them does (the caller keeps its previous scale then).
++  struct Scale {
++    double eager = 0;
++    double graph = 0;
++  };
++  static Scale scale(const Launches &from, const Launches &to) {
++    auto ratio = [](uint64_t all, uint64_t recorded, uint64_t dropped) {
++      if (recorded <= dropped)
++        return 0.0;
++      const uint64_t counted = recorded - dropped;
++      return all > counted ? double(all) / double(counted) : 1.0;
++    };
++    return Scale{ratio(to.all - from.all, to.recorded - from.recorded, 0),
++                 ratio(to.graphAll - from.graphAll,
++                       to.graphRecorded - from.graphRecorded,
++                       to.graphDropped - from.graphDropped)};
++  }
++
+ private:
+   // Per-thread launch counters, spread over cache lines so that launching
+   // threads don't share one.
+   struct alignas(64) Shard {
+     std::atomic<uint64_t> all{0};
+     std::atomic<uint64_t> recorded{0};
++    std::atomic<uint64_t> graphAll{0};
++    std::atomic<uint64_t> graphRecorded{0};
++    std::atomic<uint64_t> graphDropped{0};
+   };
+   static constexpr int kShards = 16;
+   Shard &shard();
+@@ -115,6 +165,8 @@ private:
+   static uint32_t pack(Inputs in) {
+     return (in.consumer ? 1u : 0u) | (in.always ? 2u : 0u);
+   }
++  // Kernel and graph launches made with kernel activity on.
++  uint64_t recordedLaunches() const;
+   void update(uint64_t now, Inputs in);
+   void decideLocked(uint64_t now, Inputs in);
+   bool turnOnLocked(uint64_t now);
+@@ -137,7 +189,7 @@ private:
+   bool windowed_ = false;       // windows in effect
+   bool inGap_ = false;          // off between windows, until gapEnd_
+   uint64_t windowStart_ = 0;    // when the current window opened
+-  uint64_t windowLaunches_ = 0; // launches().recorded when it opened
++  uint64_t windowLaunches_ = 0; // recordedLaunches() when it opened
+   uint64_t gapEnd_ = 0;
+ };
+ 
+diff --git a/src/kernel_stats.cpp b/src/kernel_stats.cpp
+index 33be9e6..47e8a8c 100644
+--- a/src/kernel_stats.cpp
++++ b/src/kernel_stats.cpp
+@@ -59,9 +59,13 @@ struct KeyHash {
+   }
+ };
+ 
++// Kernels of kernel launches (eager) and of graph launches apart: they scale
++// differently (kernel_activity::Switch::scale).
+ struct Slot {
+   uint64_t executions = 0;
+   uint64_t totalNs = 0;
++  uint64_t graphExecutions = 0;
++  uint64_t graphNs = 0;
+ };
+ 
+ struct Interval {
+@@ -77,7 +81,7 @@ uint32_t g_seq = 0;        // guarded by g_mutex
+ // Launch counts at the last firing that had recorded launches, and the scale
+ // it used; guarded by g_mutex.
+ kernel_activity::Switch::Launches g_lastLaunches;
+-double g_lastScale = 1.0;
++kernel_activity::Switch::Scale g_lastScale{1.0, 1.0};
+ 
+ uint64_t nowNs() {
+   struct timespec ts;
+@@ -86,34 +90,48 @@ uint64_t nowNs() {
+ }
+ 
+ // How much to scale counts by: launches since the last firing over those of
+-// them kernel activity recorded, 1 while it recorded every launch. Records
+-// arrive up to a flush period after their launch, so this is an estimate for
+-// one firing; over several it evens out. Under g_mutex.
+-double scaleLocked() {
++// them whose records count (recorded by kernel activity and not dropped as
++// stale), 1 while every launch counts. Records arrive up to a flush period
++// after their launch (graph records: at the graph's next recorded launch),
++// so this is an estimate for one firing; over several it evens out. Under
++// g_mutex.
++kernel_activity::Switch::Scale scaleLocked() {
+   const auto l = kernel_activity::global().launches();
+-  const uint64_t all = l.all - g_lastLaunches.all;
+-  const uint64_t recorded = l.recorded - g_lastLaunches.recorded;
+-  if (recorded == 0)
+-    return g_lastScale; // records of launches counted before
+-  g_lastLaunches = l;
+-  g_lastScale = all > recorded ? double(all) / double(recorded) : 1.0;
++  const auto s = kernel_activity::Switch::scale(g_lastLaunches, l);
++  // A class with no counted launches since the last firing keeps its scale
++  // and its starting counts: its records are of launches counted before.
++  if (s.eager != 0) {
++    g_lastScale.eager = s.eager;
++    g_lastLaunches.all = l.all;
++    g_lastLaunches.recorded = l.recorded;
++  }
++  if (s.graph != 0) {
++    g_lastScale.graph = s.graph;
++    g_lastLaunches.graphAll = l.graphAll;
++    g_lastLaunches.graphRecorded = l.graphRecorded;
++    g_lastLaunches.graphDropped = l.graphDropped;
++  }
+   return g_lastScale;
+ }
+ 
+-void fire(Interval &iv, uint32_t seq, double scale) {
++void fire(Interval &iv, uint32_t seq, kernel_activity::Switch::Scale scale) {
+   Header header{};
+   header.startNs = iv.startNs;
+   header.endNs = iv.endNs;
+   header.seq = seq;
+-  header.flags = kFlagStableNames | (scale != 1.0 ? kFlagSampled : 0);
++  header.flags = kFlagStableNames |
++                 (scale.eager != 1.0 || scale.graph != 1.0 ? kFlagSampled : 0);
+ 
+   std::vector<Entry> entries;
+   entries.reserve(iv.slots.size());
+   for (const auto &[key, slot] : iv.slots) {
+-    entries.push_back(
+-        Entry{key.deviceId, key.streamId,
+-              (uint64_t)std::llround(double(slot.executions) * scale),
+-              (uint64_t)std::llround(double(slot.totalNs) * scale), key.name});
++    entries.push_back(Entry{
++        key.deviceId, key.streamId,
++        (uint64_t)std::llround(double(slot.executions) * scale.eager +
++                               double(slot.graphExecutions) * scale.graph),
++        (uint64_t)std::llround(double(slot.totalNs) * scale.eager +
++                               double(slot.graphNs) * scale.graph),
++        key.name});
+   }
+   std::vector<const Entry *> ptrs;
+   ptrs.reserve(entries.size());
+@@ -125,12 +143,16 @@ void fire(Interval &iv, uint32_t seq, double scale) {
+         uint32_t(std::min<size_t>(kMaxEntriesPerFiring, ptrs.size() - off));
+     fireKernelStats(&header, ptrs.data() + off, n);
+   }
+-  uint64_t executions = 0;
+-  for (const auto &e : entries)
++  uint64_t executions = 0, totalNs = 0;
++  for (const auto &e : entries) {
+     executions += e.executions;
++    totalNs += e.totalNs;
++  }
+   PLOG_DEBUG(kLogComponent,
+-             "kernel_stats: seq=%u entries=%zu executions=%lu scale=%.2f", seq,
+-             entries.size(), (unsigned long)executions, scale);
++             "kernel_stats: seq=%u entries=%zu executions=%lu total_ms=%.3f "
++             "scale=%.2f graph_scale=%.2f",
++             seq, entries.size(), (unsigned long)executions, totalNs / 1e6,
++             scale.eager, scale.graph);
+ }
+ 
+ } // namespace
+@@ -181,8 +203,13 @@ void record(const CUpti_ActivityKernel5 *k) {
+ 
+   std::lock_guard<std::mutex> lock(g_mutex);
+   auto &slot = g_interval.slots[key];
+-  slot.executions++;
+-  slot.totalNs += dur;
++  if (k->graphId != 0) {
++    slot.graphExecutions++;
++    slot.graphNs += dur;
++  } else {
++    slot.executions++;
++    slot.totalNs += dur;
++  }
+   g_interval.startNs = std::min(g_interval.startNs, k->start);
+   g_interval.endNs = std::max(g_interval.endNs, k->end);
+ }
+@@ -190,7 +217,7 @@ void record(const CUpti_ActivityKernel5 *k) {
+ void maybeEmit(bool force) {
+   Interval iv;
+   uint32_t seq;
+-  double scale;
++  kernel_activity::Switch::Scale scale;
+   {
+     std::lock_guard<std::mutex> lock(g_mutex);
+     const uint64_t now = nowNs();
+diff --git a/src/kernel_stats.h b/src/kernel_stats.h
+index 717e99d..3c22f5c 100644
+--- a/src/kernel_stats.h
++++ b/src/kernel_stats.h
+@@ -15,8 +15,9 @@
+ // before the correlation filter drops the unsampled ones. They are exact
+ // while kernel activity is on for every launch; with kernel activity windows
+ // (kernel_activity.h) they count the kernels of launches in the windows,
+-// scaled up by all launches over those in the windows, and carry
+-// kFlagSampled. Counts accumulate
++// scaled up by all launches over those in the windows (kernel and graph
++// launches apart, and leaving out graph launches whose records are stale,
++// see graph_launches.h), and carry kFlagSampled. Counts accumulate
+ // per (device, stream, kernel name) and leave through the kernel_stats probe
+ // as deltas: at most once a second from completeBuffer, and once more from
+ // cleanup after the final flush. Nothing is counted while no consumer is
+diff --git a/test/test_graph_launches.cpp b/test/test_graph_launches.cpp
+new file mode 100644
+index 0000000..3f96dfa
+--- /dev/null
++++ b/test/test_graph_launches.cpp
+@@ -0,0 +1,288 @@
++// test_graph_launches.cpp — unit test for stale graph launches
++// (src/graph_launches.cpp) and the kernel_stats scale
++// (kernel_activity::Switch::scale), no CUDA needed. It simulates CUPTI's
++// graph timing on a fake clock: a graph's node slots keep the earliest start
++// and the latest end of its executions until its next launch with kernel
++// activity on collects them, as measured on H200 with CUPTI 13. Eager
++// kernels, one graph, many graphs round-robin and torch.compile-like steps
++// run under kernel activity windows (and always on); the kernel records
++// parcagpu keeps must time their kernels exactly, and their summed duration
++// times the scale must be within 10% of the true kernel time.
++//
++// Build and run: make test-graph-launches.
++
++#include "graph_launches.h"
++#include "kernel_activity.h"
++
++#include <cmath>
++#include <cstdio>
++#include <set>
++#include <unordered_map>
++#include <vector>
++
++using parcagpu::GraphLaunches;
++using parcagpu::kernel_activity::Switch;
++
++namespace {
++
++constexpr uint64_t kUs = 1'000ULL;
++constexpr uint64_t kMs = 1'000'000ULL;
++constexpr uint64_t kSec = 1'000'000'000ULL;
++
++int g_failures = 0;
++#define CHECK(cond)                                                            \
++  do {                                                                         \
++    if (!(cond)) {                                                             \
++      std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__,    \
++                   #cond);                                                     \
++      g_failures++;                                                            \
++    }                                                                          \
++  } while (0)
++
++bool fakeSet(bool) { return true; }
++
++// A kernel record as CUPTI delivers it.
++struct Record {
++  uint32_t correlationId;
++  bool graph;
++  uint64_t start, end;
++  uint64_t trueNs; // what the kernel really took (for the check)
++};
++
++// One instantiated graph: its nodes' lengths and CUPTI's timing slots.
++struct Graph {
++  std::vector<uint64_t> nodeNs;
++  // Collected at the next launch with kernel activity on.
++  bool pending = false;
++  uint32_t pendingCorrelation = 0;
++  std::vector<uint64_t> start, end, trueNs;
++};
++
++// The simulated process: a GPU that runs every launch as soon as it's made
++// (the CPU waits for it), CUPTI, and parcagpu's bookkeeping.
++class Sim {
++public:
++  // fix: whether parcagpu drops stale graph records (the change under test).
++  Sim(uint64_t windowNs, uint64_t gapNs, bool fix) : fix_(fix) {
++    sw_.init(fakeSet, /*on=*/true, windowNs, gapNs);
++    in_ = Switch::Inputs{/*consumer=*/true, /*always=*/gapNs == 0};
++    from_ = sw_.launches();
++  }
++
++  void eager(uint64_t ns) {
++    const bool rec = enter(false);
++    const uint32_t id = nextId_++;
++    if (rec)
++      delivered_.push_back(Record{id, false, now_, now_ + ns, ns});
++    run(ns);
++  }
++
++  void graph(Graph &g) {
++    const uint64_t exec = reinterpret_cast<uint64_t>(&g);
++    if (fix_ && tracker_.needsRecording(exec))
++      sw_.openWindow(now_, in_);
++    const bool rec = enter(true);
++    const uint32_t id = nextId_++;
++    if (fix_ && tracker_.onLaunch(exec, id, rec, now_))
++      sw_.dropRecordedGraph();
++    // The graph rate limiter: 2.5 launches a second, spent only on recorded
++    // launches (kernel_executed).
++    if (rec && now_ >= nextSampleNs_) {
++      nextSampleNs_ = now_ + 400 * kMs;
++      sampled_.insert(id);
++      if (fix_)
++        tracker_.markSampled(id);
++    }
++    if (rec && g.pending) {
++      // This launch collects the previous one's slots.
++      for (size_t i = 0; i < g.nodeNs.size(); i++)
++        delivered_.push_back(Record{g.pendingCorrelation, true, g.start[i],
++                                    g.end[i], g.trueNs[i]});
++      g.pending = false;
++    }
++    if (g.start.empty()) {
++      g.start.resize(g.nodeNs.size());
++      g.end.resize(g.nodeNs.size());
++      g.trueNs.resize(g.nodeNs.size());
++    }
++    for (size_t i = 0; i < g.nodeNs.size(); i++) {
++      if (rec) {
++        g.start[i] = now_;
++        g.trueNs[i] = g.nodeNs[i];
++      }
++      // Executions with kernel activity off still move the slot's end.
++      if (rec || g.pending)
++        g.end[i] = now_ + g.nodeNs[i];
++      run(g.nodeNs[i]);
++    }
++    if (rec) {
++      g.pending = true;
++      g.pendingCorrelation = id;
++    }
++  }
++
++  // Ends the run: CUPTI collects every graph's last slots (graph exec
++  // destroy, final flush). Returns {kept duration x scale, true time}.
++  struct Result {
++    double estimateNs;
++    double trueNs;
++    uint64_t kept, wrong;
++    // Sampled graph launches, and those of them whose records are kept and
++    // exact: the gpu_kernel_time profile.
++    uint64_t sampled, sampledKept;
++  };
++  Result finish(std::vector<Graph *> graphs) {
++    for (Graph *g : graphs)
++      if (g->pending)
++        for (size_t i = 0; i < g->nodeNs.size(); i++)
++          delivered_.push_back(Record{g->pendingCorrelation, true, g->start[i],
++                                      g->end[i], g->trueNs[i]});
++    Result r{0, double(busyNs_), 0, 0, sampled_.size(), 0};
++    double eagerNs = 0, graphNs = 0;
++    std::set<uint32_t> sampledKept;
++    for (const Record &rec : delivered_) {
++      if (fix_ && rec.graph && tracker_.isStale(rec.correlationId))
++        continue;
++      r.kept++;
++      if (rec.end - rec.start != rec.trueNs)
++        r.wrong++;
++      else if (sampled_.count(rec.correlationId))
++        sampledKept.insert(rec.correlationId);
++      (rec.graph ? graphNs : eagerNs) += double(rec.end - rec.start);
++    }
++    r.sampledKept = sampledKept.size();
++    const Switch::Scale scale = Switch::scale(from_, sw_.launches());
++    r.estimateNs = eagerNs * scale.eager + graphNs * scale.graph;
++    return r;
++  }
++
++private:
++  // A launch's ENTER: the switch decides and counts; recorded if on. The CPU
++  // spends 2-12 us launching, so launches don't line up with windows.
++  bool enter(bool graph) {
++    rng_ = rng_ * 6364136223846793005ULL + 1442695040888963407ULL;
++    now_ += 2 * kUs + (rng_ >> 33) % (10 * kUs);
++    sw_.onCall(now_, /*launch=*/true, in_, /*frozen=*/false, graph);
++    return sw_.recorded(sw_.epoch());
++  }
++  void run(uint64_t ns) {
++    now_ += ns;
++    busyNs_ += ns;
++  }
++
++  bool fix_;
++  Switch sw_;
++  Switch::Inputs in_{};
++  Switch::Launches from_;
++  GraphLaunches tracker_;
++  uint64_t now_ = kSec;
++  uint64_t busyNs_ = 0;
++  uint32_t nextId_ = 1;
++  uint64_t rng_ = 42;
++  uint64_t nextSampleNs_ = 0;
++  std::set<uint32_t> sampled_;
++  std::vector<Record> delivered_;
++};
++
++// Runs one workload with and without the fix; the fixed run must keep only
++// exact records and estimate the total within 10%.
++template <typename Body>
++void check(const char *name, uint64_t windowNs, uint64_t gapNs, Body body) {
++  Sim::Result r[2];
++  for (int fix = 0; fix < 2; fix++) {
++    Sim sim(windowNs, gapNs, fix);
++    r[fix] = body(sim);
++  }
++  const double before = r[0].estimateNs / r[0].trueNs;
++  const double after = r[1].estimateNs / r[1].trueNs;
++  std::printf(
++      "%-28s estimate/true before %8.3f (%llu of %llu records wrong, "
++      "%llu of %llu sampled graph launches exact)  after %5.3f (%llu "
++      "of %llu exact)\n",
++      name, before, (unsigned long long)r[0].wrong,
++      (unsigned long long)r[0].kept, (unsigned long long)r[0].sampledKept,
++      (unsigned long long)r[0].sampled, after,
++      (unsigned long long)r[1].sampledKept, (unsigned long long)r[1].sampled);
++  CHECK(r[1].wrong == 0);
++  CHECK(r[1].kept > 0);
++  CHECK(std::fabs(after - 1.0) < 0.10);
++  // The profile keeps (nearly) every sampled graph launch, exactly timed.
++  CHECK(r[1].sampledKept * 10 >= r[1].sampled * 9);
++}
++
++void runAll(uint64_t windowNs, uint64_t gapNs, const char *mode) {
++  std::printf("-- kernel activity %s\n", mode);
++
++  check("eager", windowNs, gapNs, [](Sim &s) {
++    for (int i = 0; i < 40000; i++)
++      s.eager(500 * kUs);
++    return s.finish({});
++  });
++
++  check("one graph, 16 nodes", windowNs, gapNs, [](Sim &s) {
++    Graph g{std::vector<uint64_t>(16, 550 * kUs)};
++    for (int i = 0; i < 2500; i++)
++      s.graph(g);
++    return s.finish({&g});
++  });
++
++  check("256 graphs round-robin", windowNs, gapNs, [](Sim &s) {
++    std::vector<Graph> gs(256);
++    std::vector<Graph *> ptrs;
++    for (int i = 0; i < 256; i++) {
++      gs[i].nodeNs.assign(4, (100 + i / 2) * kUs);
++      ptrs.push_back(&gs[i]);
++    }
++    for (int i = 0; i < 40000; i++)
++      s.graph(gs[i % 256]);
++    return s.finish(ptrs);
++  });
++
++  check("compile steps (graph trees)", windowNs, gapNs, [](Sim &s) {
++    // Three shapes, each a forward and a backward graph, plus eager
++    // optimizer kernels between them.
++    std::vector<Graph> gs(6);
++    std::vector<Graph *> ptrs;
++    for (int i = 0; i < 6; i++) {
++      for (int n = 0; n < 60 + 20 * i; n++)
++        gs[i].nodeNs.push_back((10 + (n * 37 + i * 11) % 190) * kUs);
++      ptrs.push_back(&gs[i]);
++    }
++    for (int step = 0; step < 600; step++)
++      for (int shape = 0; shape < 3; shape++) {
++        s.graph(gs[2 * shape]);
++        s.graph(gs[2 * shape + 1]);
++        for (int k = 0; k < 40; k++)
++          s.eager(15 * kUs);
++      }
++    return s.finish(ptrs);
++  });
++}
++
++} // namespace
++
++int main() {
++  runAll(10 * kMs, 90 * kMs, "in windows (10 ms on, 90 ms off)");
++  runAll(10 * kMs, 0, "always on");
++
++  // Bookkeeping: a stale launch is reported once, and a recorded launch in
++  // between clears the exec.
++  GraphLaunches t;
++  CHECK(!t.onLaunch(1, 10, true, kSec));
++  CHECK(!t.onLaunch(1, 11, true, kSec));
++  CHECK(!t.isStale(10));
++  CHECK(t.onLaunch(1, 12, false, kSec));
++  CHECK(t.isStale(11));
++  CHECK(!t.onLaunch(1, 13, false, kSec));
++  CHECK(!t.onLaunch(2, 20, false, kSec));
++  // Stale launches are forgotten after kKeepNs.
++  CHECK(!t.onLaunch(3, 30, true, kSec + GraphLaunches::kKeepNs + 2 * kSec));
++  CHECK(!t.isStale(11));
++
++  if (g_failures) {
++    std::fprintf(stderr, "%d check(s) failed\n", g_failures);
++    return 1;
++  }
++  std::printf("PASS\n");
++  return 0;
++}
+-- 
+2.53.0
+
