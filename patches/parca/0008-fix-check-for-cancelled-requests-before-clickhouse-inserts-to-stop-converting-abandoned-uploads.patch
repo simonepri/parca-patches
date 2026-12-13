@@ -1,0 +1,208 @@
+From 2743c24ec410ecc584dc98541708f3c407c82cee Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:31:18 +0000
+Subject: [PATCH] pkg/profilestore, pkg/clickhouse: stop ingesting uploads
+ whose caller has gone
+
+Converting a large Arrow upload can take longer than the caller's
+deadline when the server is CPU-bound, and nothing between decoding the
+upload and inserting it checked the request context. The server kept
+converting uploads whose clients had already given up, took a ClickHouse
+connection for each, and cancelled the insert only once the batch was
+prepared, which added load exactly when the server was saturated.
+
+WriteArrow and Write now check the context between records, before
+building the internal record and before ingesting it, and the ClickHouse
+ingester checks it before preparing a batch and every 1024 rows while
+filling one. Ingest also aborts the batch on every path that does not
+reach Send, so an early return always gives its connection back.
+---
+ pkg/clickhouse/ingester.go             | 23 ++++++++++++++
+ pkg/clickhouse/ingester_cancel_test.go | 44 ++++++++++++++++++++++++++
+ pkg/profilestore/profilecolumnstore.go | 25 +++++++++++++++
+ 3 files changed, 92 insertions(+)
+ create mode 100644 pkg/clickhouse/ingester_cancel_test.go
+
+diff --git a/pkg/clickhouse/ingester.go b/pkg/clickhouse/ingester.go
+index 128a1a2..28c497e 100644
+--- a/pkg/clickhouse/ingester.go
++++ b/pkg/clickhouse/ingester.go
+@@ -27,6 +27,9 @@ import (
+ 	"github.com/parca-dev/parca/pkg/profile"
+ )
+ 
++// cancelCheckRows is how many rows Ingest converts between checks for a cancelled context.
++const cancelCheckRows = 1024
++
+ // Ingester implements the ingester.Ingester interface for ClickHouse.
+ type Ingester struct {
+ 	logger log.Logger
+@@ -48,10 +51,22 @@ func (i *Ingester) Ingest(ctx context.Context, record arrow.RecordBatch) error {
+ 		return nil
+ 	}
+ 
++	// A request whose caller has gone needs no ClickHouse connection.
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++
+ 	batch, err := i.client.PrepareBatch(ctx, InsertSQL(i.client.Database(), i.client.Table()))
+ 	if err != nil {
+ 		return fmt.Errorf("failed to prepare batch: %w", err)
+ 	}
++	// Abort returns the batch's connection to the pool on every path that does not reach Send.
++	sent := false
++	defer func() {
++		if !sent {
++			_ = batch.Abort()
++		}
++	}()
+ 
+ 	schema := record.Schema()
+ 
+@@ -78,6 +93,13 @@ func (i *Ingester) Ingest(ctx context.Context, record arrow.RecordBatch) error {
+ 	}
+ 
+ 	for row := 0; row < int(record.NumRows()); row++ {
++		// Converting rows holds a pooled connection, so stop once the caller has gone.
++		if row%cancelCheckRows == 0 {
++			if err := ctx.Err(); err != nil {
++				return err
++			}
++		}
++
+ 		// Extract profile metadata
+ 		name := getStringValue(record, nameIdx, row)
+ 		sampleType := getStringValue(record, sampleTypeIdx, row)
+@@ -135,6 +157,7 @@ func (i *Ingester) Ingest(ctx context.Context, record arrow.RecordBatch) error {
+ 		}
+ 	}
+ 
++	sent = true
+ 	if err := batch.Send(); err != nil {
+ 		return fmt.Errorf("failed to send batch: %w", err)
+ 	}
+diff --git a/pkg/clickhouse/ingester_cancel_test.go b/pkg/clickhouse/ingester_cancel_test.go
+new file mode 100644
+index 0000000..e96e9c5
+--- /dev/null
++++ b/pkg/clickhouse/ingester_cancel_test.go
+@@ -0,0 +1,44 @@
++// Copyright 2024-2026 The Parca Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package clickhouse
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/apache/arrow-go/v18/arrow"
++	"github.com/apache/arrow-go/v18/arrow/array"
++	"github.com/apache/arrow-go/v18/arrow/memory"
++	"github.com/go-kit/log"
++)
++
++// TestIngestCancelledContextSkipsClickHouse checks that a cancelled request returns its context error before it
++// takes a ClickHouse connection; the ingester has no client here, so reaching PrepareBatch would panic.
++func TestIngestCancelledContextSkipsClickHouse(t *testing.T) {
++	schema := arrow.NewSchema([]arrow.Field{{Name: "value", Type: arrow.PrimitiveTypes.Int64}}, nil)
++	b := array.NewRecordBuilder(memory.NewGoAllocator(), schema)
++	defer b.Release()
++	b.Field(0).(*array.Int64Builder).Append(1)
++	record := b.NewRecordBatch()
++	defer record.Release()
++
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++
++	err := NewIngester(log.NewNopLogger(), nil).Ingest(ctx, record)
++	if !errors.Is(err, context.Canceled) {
++		t.Fatalf("Ingest() error = %v, want %v", err, context.Canceled)
++	}
++}
+diff --git a/pkg/profilestore/profilecolumnstore.go b/pkg/profilestore/profilecolumnstore.go
+index f4c0958..75b6a9f 100644
+--- a/pkg/profilestore/profilecolumnstore.go
++++ b/pkg/profilestore/profilecolumnstore.go
+@@ -17,6 +17,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"encoding/base64"
++	"errors"
+ 	"fmt"
+ 	"strings"
+ 	"sync"
+@@ -284,6 +285,9 @@ func (s *ProfileColumnStore) WriteArrow(ctx context.Context, req *profilestorepb
+ 	defer c.Release()
+ 
+ 	for r.Next() {
++		if err := ctx.Err(); err != nil {
++			return nil, contextError(err)
++		}
+ 		rec := r.RecordBatch()
+ 		level.Debug(s.logger).Log("msg", "received arrow record", "rows", rec.NumRows())
+ 
+@@ -308,6 +312,10 @@ func (s *ProfileColumnStore) WriteArrow(ctx context.Context, req *profilestorepb
+ 		return nil, status.Errorf(codes.InvalidArgument, "validate record: %v", err)
+ 	}
+ 
++	if err := ctx.Err(); err != nil {
++		return nil, contextError(err)
++	}
++
+ 	ir, err := c.NewRecord(ctx)
+ 	if err != nil {
+ 		return nil, status.Errorf(codes.Internal, "build internal record: %v", err)
+@@ -318,6 +326,11 @@ func (s *ProfileColumnStore) WriteArrow(ctx context.Context, req *profilestorepb
+ 		return &profilestorepb.WriteArrowResponse{}, nil
+ 	}
+ 
++	// Converting a large upload can outlast the caller's deadline; storing it then only wastes the backend's time.
++	if err := ctx.Err(); err != nil {
++		return nil, contextError(err)
++	}
++
+ 	if err := s.ingester.Ingest(ctx, ir); err != nil {
+ 		return nil, status.Errorf(codes.Internal, "failed to ingest record: %v", err)
+ 	}
+@@ -325,6 +338,14 @@ func (s *ProfileColumnStore) WriteArrow(ctx context.Context, req *profilestorepb
+ 	return &profilestorepb.WriteArrowResponse{}, nil
+ }
+ 
++// contextError converts the error of a cancelled or expired request context to its gRPC status.
++func contextError(err error) error {
++	if errors.Is(err, context.DeadlineExceeded) {
++		return status.Error(codes.DeadlineExceeded, err.Error())
++	}
++	return status.Error(codes.Canceled, err.Error())
++}
++
+ type recordKind int
+ 
+ const (
+@@ -462,6 +483,10 @@ func (s *ProfileColumnStore) write(ctx context.Context, server profilestorepb.Pr
+ 		return nil
+ 	}
+ 
++	if err := ctx.Err(); err != nil {
++		return contextError(err)
++	}
++
+ 	if err := s.ingester.Ingest(ctx, ir); err != nil {
+ 		return status.Errorf(codes.Internal, "failed to ingest record: %v", err)
+ 	}
+-- 
+2.53.0
+

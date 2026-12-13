@@ -1,0 +1,40 @@
+From 08793eadaf59a5528d7d94647ea92fec602970f2 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:31:30 +0000
+Subject: [PATCH] pkg/server: accept large responses in the REST gateway
+
+The gRPC server sends messages up to debuginfo.MaxMsgSize, but the REST
+gateway reads its responses through a client connection with gRPC's
+default 4 MiB receive limit. A REST query whose response is larger, such
+as a top report merged over every profiled process for one minute,
+fails with "grpc: received message larger than max (10465108 vs.
+4194304)" after the server has done all the work, while the same query
+over gRPC-web succeeds.
+
+The gateway's client connection now accepts the same size the server
+sends.
+---
+ pkg/server/server.go | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/pkg/server/server.go b/pkg/server/server.go
+index 09caba9..d0c1266 100644
+--- a/pkg/server/server.go
++++ b/pkg/server/server.go
+@@ -117,7 +117,12 @@ func (s *Server) ListenAndServe(
+ 		),
+ 	)
+ 
+-	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
++	opts := []grpc.DialOption{
++		grpc.WithTransportCredentials(insecure.NewCredentials()),
++		// The REST gateway reads responses from the gRPC server above, so it accepts the same message size the
++		// server sends; with gRPC's 4 MiB default, a large query response fails with ResourceExhausted.
++		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(debuginfo.MaxMsgSize)),
++	}
+ 
+ 	grpcWebMux := runtime.NewServeMux()
+ 	for _, r := range registerables {
+-- 
+2.53.0
+
