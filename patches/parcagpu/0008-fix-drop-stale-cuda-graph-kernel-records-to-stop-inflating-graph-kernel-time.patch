@@ -39,7 +39,7 @@ launches apart, counting only graph launches whose records are kept.
  create mode 100644 test/test_graph_launches.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 4ccccb0..9a7c14b 100644
+index 94e0834..9f85bde 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -125,6 +125,7 @@ add_library(parcagpucupti SHARED
@@ -103,7 +103,7 @@ index c4182a6..a72ff1f 100644
    kernel_stats.cpp    kernel_stats probe
    device_info.cpp     device_info probe
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index 453b746..bd715a3 100644
+index a53dcf5..6eb1fb3 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -29,6 +29,7 @@
@@ -179,7 +179,7 @@ index 453b746..bd715a3 100644
          // Count every execution, sampled or not, before the filter below
          // drops the launches the rate limiter skipped.
          kernel_stats::record(k);
-@@ -1646,9 +1684,13 @@ private:
+@@ -1645,9 +1683,13 @@ private:
      kernel_stats::maybeEmit(/*force=*/false);
  
      PLOG_TRACE(kLogComponent,
@@ -195,7 +195,7 @@ index 453b746..bd715a3 100644
  
      // Reset to 0 rather than decrement - one API callback can produce N
      // activities so decrementing by recordCount can cause underflow
-@@ -1862,11 +1904,24 @@ private:
+@@ -1861,11 +1903,24 @@ private:
            // runtime one has the runtime call's correlation ID).
            if (!isBlocking) {
              auto &activity = kernel_activity::global();
@@ -221,7 +221,7 @@ index 453b746..bd715a3 100644
              if (domain == CUPTI_CB_DOMAIN_RUNTIME_API ||
                  correlationId != runtimeEnterCorrelationId)
                launchEnterEpoch = activity.epoch();
-@@ -1972,6 +2027,27 @@ private:
+@@ -1971,6 +2026,27 @@ private:
            return;
          }
  
@@ -249,7 +249,7 @@ index 453b746..bd715a3 100644
          // Skip correlation/rate-limiter work when no profiler is attached.
          if (!PARCAGPU_CUDA_CORRELATION_ENABLED())
            return;
-@@ -2038,6 +2114,8 @@ private:
+@@ -2037,6 +2113,8 @@ private:
          // launch's context is PC sampling, whichever thread opened the window:
          // every kernel needs its correlation callback to match PC samples to
          // CPU stacks on the agent side.
@@ -258,7 +258,7 @@ index 453b746..bd715a3 100644
          if (!pcSampling) {
            applyRateLimits();
            TokenBucket &limiter =
-@@ -2060,6 +2138,7 @@ private:
+@@ -2059,6 +2137,7 @@ private:
          // activity off) has none to match.
          if (recorded && isGraphLaunch) {
            g_graphCorrelationMap.insert(correlationId);
@@ -1229,6 +1229,3 @@ index 0000000..c7e66cf
 +  std::printf("PASS\n");
 +  return 0;
 +}
--- 
-2.53.0
-

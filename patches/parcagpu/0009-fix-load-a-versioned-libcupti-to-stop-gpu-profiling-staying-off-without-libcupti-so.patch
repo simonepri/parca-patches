@@ -1,0 +1,366 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:29:06 +0000
+Subject: [PATCH] fix: load a versioned libcupti when no libcupti.so exists
+
+Outside the bundled copies, parcagpu looks for CUPTI only as
+libcupti.so, in TRITON_CUPTI_LIB_PATH or on the library path. Systems
+that install only the versioned runtime name, such as a distribution's
+CUPTI runtime package or a directory with only libcupti.so.12 or .13,
+have none, so a build without the bundled files stays inactive there.
+Before the early return added with the bundled copies, the same lookup
+threw from the exit cleanup and aborted the host process.
+
+When no libcupti.so loads, try libcupti.so.<major> in the same places:
+first the major the bundled lookup picks for the driver and GPUs, then
+12 after 13, as CUPTI 12 runs with every driver CUPTI 13 does. CUPTI 13
+is never tried on a driver older than CUDA 13. A versioned CUPTI the
+application has already loaded is skipped, since dlopen by name would
+return that copy and parcagpu does not share the application's CUPTI.
+With nothing found, parcagpu logs one error naming every file it tried
+and how to point it at a CUPTI, and runs without CUPTI.
+---
+ CMakeLists.txt               | 33 +++++++++++++
+ README.md                    | 16 +++++--
+ src/cupti.cpp                | 62 ++++++++++++++++++++----
+ test/test-versioned-cupti.sh | 92 ++++++++++++++++++++++++++++++++++++
+ test/test_versioned_cupti.c  | 32 +++++++++++++
+ 5 files changed, 223 insertions(+), 12 deletions(-)
+ create mode 100755 test/test-versioned-cupti.sh
+ create mode 100644 test/test_versioned_cupti.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9f85bde..c957ac0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -278,6 +278,37 @@ if(BUILD_TESTS)
+         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+     )
+ 
++    # Mock CUPTI under versioned names only, with matching sonames, in a
++    # directory of their own (versioned-cupti test).
++    foreach(major 12 13)
++        add_library(cupti_mock_${major} SHARED
++            test/mock_cupti.c
++        )
++        target_include_directories(cupti_mock_${major} PRIVATE
++            ${CUDA_INCLUDE_DIR}
++        )
++        target_link_options(cupti_mock_${major} PRIVATE
++            -Wl,-soname,libcupti.so.${major}
++        )
++        set_target_properties(cupti_mock_${major} PROPERTIES
++            PREFIX ""
++            OUTPUT_NAME "libcupti"
++            SUFFIX ".so.${major}"
++            NO_SONAME ON
++            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/versioned-cupti"
++        )
++    endforeach()
++
++    # Loads libparcagpucupti.so as the driver does (versioned-cupti test).
++    # Links only the mock driver: CUPTI must come from the test's library path.
++    add_executable(test_versioned_cupti
++        test/test_versioned_cupti.c
++    )
++    target_link_libraries(test_versioned_cupti dl)
++    set_target_properties(test_versioned_cupti PROPERTIES
++        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
++    )
++
+     # Create libcuda.so.1 symlink for test (Proton expects libcuda.so.1)
+     add_custom_command(TARGET cuda_mock POST_BUILD
+         COMMAND ${CMAKE_COMMAND} -E create_symlink
+@@ -525,6 +556,8 @@ if(BUILD_TESTS)
+     parcagpu_test(exit-pc-sampling-busy LABELS mock TIMEOUT 30
+         COMMAND ${PARCAGPU_TEST_BIN}/test_exit_pc_sampling ${PARCAGPU_TEST_LIB}
+             --busy)
++    parcagpu_test(versioned-cupti LABELS mock TIMEOUT 60
++        COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-versioned-cupti.sh)
+     find_program(GO_EXECUTABLE go)
+     if(GO_EXECUTABLE)
+         add_test(NAME agent-ctl COMMAND ${GO_EXECUTABLE} test -count=1 ./...
+diff --git a/README.md b/README.md
+index a72ff1f..f6eb283 100644
+--- a/README.md
++++ b/README.md
+@@ -35,9 +35,10 @@ directory. You don't need to set an environment variable.
+ 
+ parcagpu looks for CUPTI in this order:
+ 
+-1. `libcupti.so` in the directory named by `TRITON_CUPTI_LIB_PATH`. Set it to
+-   use your own CUPTI instead of the bundled one. If it can't be loaded,
+-   parcagpu logs a warning and continues.
++1. `libcupti.so` in the directory named by `TRITON_CUPTI_LIB_PATH`, or if
++   there is none, a versioned name as in step 3. Set it to use your own CUPTI
++   instead of the bundled one. If it can't be loaded, parcagpu logs a warning
++   and continues.
+ 2. A bundled CUPTI:
+    - `libcupti.so.13` when the driver supports CUDA 13 (driver 580 or newer)
+      and every GPU is Turing or newer (compute capability 7.5). GPUs released
+@@ -48,7 +49,14 @@ parcagpu looks for CUPTI in this order:
+ 3. A `libcupti.so` the process has already loaded, then `libcupti.so` on
+    `LD_LIBRARY_PATH` and the system library paths. Only builds without the
+    bundled files get this far. The bundled CUPTI goes first because an older
+-   `libcupti.so` on the library path records nothing on newer GPUs.
++   `libcupti.so` on the library path records nothing on newer GPUs. Where no
++   `libcupti.so` exists, as with a distribution's CUPTI runtime package,
++   parcagpu tries the versioned name it would pick in step 2, then
++   `libcupti.so.12` after `.13`. It skips a versioned CUPTI the application
++   has already loaded, for the reason below.
++
++With no CUPTI found, parcagpu logs an error naming the files it tried and
++stays inactive; the process runs as without it.
+ 
+ `PARCAGPU_DEBUG=1` prints the choice. When PC sampling is on, parcagpu also
+ loads the `libnvperf_host.so` (about 110 MB of memory) in the same directory
+diff --git a/src/cupti.cpp b/src/cupti.cpp
+index 6eb1fb3..a697ecc 100644
+--- a/src/cupti.cpp
++++ b/src/cupti.cpp
+@@ -13,6 +13,7 @@
+ #include <string>
+ #include <time.h>
+ #include <unistd.h>
++#include <vector>
+ 
+ // USDT probes — must come before any header that might include <sys/sdt.h>,
+ // so that _SDT_HAS_SEMAPHORES is defined first.
+@@ -898,36 +899,59 @@ static int bundledCuptiMajor() {
+   return minCC >= 75 ? 13 : 12;
+ }
+ 
++// Versioned CUPTI names to try where no libcupti.so exists, best first:
++// libcupti.so.<preferred>, the major bundledCuptiMajor() picks for the driver
++// and GPUs, then libcupti.so.12 after .13, since CUPTI 12 runs with every
++// driver CUPTI 13 does. CUPTI 13 is never tried on a driver older than CUDA 13.
++static std::vector<std::string> versionedCuptiNames(int preferred) {
++  if (preferred == 13)
++    return {"libcupti.so.13", "libcupti.so.12"};
++  return {"libcupti.so.12"};
++}
++
+ // Load libcupti for Proton's dispatch, trying in order:
+-//  1. TRITON_CUPTI_LIB_PATH, the explicit override.
++//  1. TRITON_CUPTI_LIB_PATH, the explicit override: libcupti.so, then the
++//     versioned names.
+ //  2. libcupti.so.12 or libcupti.so.13 shipped next to this library, picked
+ //     for the driver and GPUs. It goes before the system lookup because an
+ //     older libcupti.so on the library path silently records nothing on
+ //     newer GPUs (parcagpu#24).
+ //  3. A libcupti.so the process has already loaded, then LD_LIBRARY_PATH and
+-//     ld.so.cache, for builds without the bundled files.
++//     ld.so.cache, for builds without the bundled files; then the versioned
++//     names, for systems that install no unversioned libcupti.so
++//     (parcagpu#36).
+ // An application's own libcupti.so.12/.13 (pip wheels) is not reused: CUPTI
+ // takes one subscriber per process either way, and in a shared copy the
+ // application's later cuptiActivityRegisterCallbacks steals our records.
++// With no CUPTI found, Cupti::lib stays null and parcagpu stays inactive.
+ static void loadCupti() {
+   using Cupti = proton::cupti::ExternLibCupti;
++  int preferred = bundledCuptiMajor();
++  std::vector<std::string> versioned = versionedCuptiNames(preferred);
++
+   std::string overrideDir = proton::getStrEnv(Cupti::pathEnv);
+   if (!overrideDir.empty()) {
+     std::string path = overrideDir + "/" + Cupti::name;
+     Cupti::lib = dlopen(path.c_str(), RTLD_LOCAL | RTLD_LAZY);
++    std::string error = Cupti::lib ? "" : dlerror();
++    for (size_t i = 0; !Cupti::lib && i < versioned.size(); i++) {
++      path = overrideDir + "/" + versioned[i];
++      Cupti::lib = dlopen(path.c_str(), RTLD_LOCAL | RTLD_LAZY);
++    }
+     if (Cupti::lib) {
+       PLOG_DEBUG(kLogComponent, "Using %s from %s", path.c_str(),
+                  Cupti::pathEnv);
+       return;
+     }
+-    PLOG_WARN(0, kLogComponent, "Ignoring %s: %s", Cupti::pathEnv, dlerror());
++    PLOG_WARN(0, kLogComponent, "Ignoring %s: %s", Cupti::pathEnv,
++              error.c_str());
+   }
+ 
+   Dl_info info;
+   if (dladdr(reinterpret_cast<void *>(&loadCupti), &info) && info.dli_fname) {
+     std::string dir = info.dli_fname;
+     dir = dir.substr(0, dir.rfind('/') + 1);
+-    std::string major = std::to_string(bundledCuptiMajor());
++    std::string major = std::to_string(preferred);
+     std::string path = dir + "libcupti.so." + major;
+     Cupti::lib = dlopen(path.c_str(), RTLD_LOCAL | RTLD_LAZY);
+     if (Cupti::lib) {
+@@ -941,11 +965,33 @@ static void loadCupti() {
+   Cupti::lib = dlopen(Cupti::name, RTLD_NOLOAD);
+   if (!Cupti::lib)
+     Cupti::lib = dlopen(Cupti::name, RTLD_LOCAL | RTLD_LAZY);
+-  if (Cupti::lib)
++  if (Cupti::lib) {
+     PLOG_DEBUG(kLogComponent, "Using system %s", Cupti::name);
+-  else
+-    PLOG_ERROR(0, kLogComponent, "parcagpu %s inactive: no libcupti found: %s",
+-               parcagpu::buildVersion(), dlerror());
++    return;
++  }
++  PLOG_DEBUG(kLogComponent, "No system %s: %s", Cupti::name, dlerror());
++
++  std::string tried = Cupti::name;
++  for (const std::string &name : versioned) {
++    tried += ", " + name;
++    // Loaded already: the application's own copy, which dlopen by name
++    // would return.
++    if (void *own = dlopen(name.c_str(), RTLD_NOLOAD | RTLD_LAZY)) {
++      dlclose(own);
++      tried += " (the application's, not shared)";
++      continue;
++    }
++    Cupti::lib = dlopen(name.c_str(), RTLD_LOCAL | RTLD_LAZY);
++    if (Cupti::lib) {
++      PLOG_INFO(kLogComponent, "Using system %s", name.c_str());
++      return;
++    }
++    PLOG_DEBUG(kLogComponent, "No system %s: %s", name.c_str(), dlerror());
++  }
++  PLOG_ERROR(0, kLogComponent,
++             "parcagpu %s inactive: no libcupti found (tried %s); set %s to "
++             "a CUPTI directory",
++             parcagpu::buildVersion(), tried.c_str(), Cupti::pathEnv);
+ }
+ 
+ // CUPTI's PC sampling dlopens "libnvperf_host.so" by name, without an
+diff --git a/test/test-versioned-cupti.sh b/test/test-versioned-cupti.sh
+new file mode 100755
+index 0000000..e49f697
+--- /dev/null
++++ b/test/test-versioned-cupti.sh
+@@ -0,0 +1,92 @@
++#!/bin/bash
++# Checks how parcagpu loads CUPTI when no unversioned libcupti.so exists
++# (parcagpu#36), against mock CUPTI copies named libcupti.so.12 and .13 and
++# the mock driver, which reports CUDA 12.8:
++#
++#   1. Only libcupti.so.12 on LD_LIBRARY_PATH: parcagpu loads it.
++#   2. Only libcupti.so.12 in TRITON_CUPTI_LIB_PATH: parcagpu loads it.
++#   3. Only libcupti.so.13: not loaded on a CUDA 12 driver.
++#   4. The application already loaded libcupti.so.12: not shared.
++#   5. No CUPTI at all.
++#
++# In 3-5 parcagpu stays inactive and says so. In every case the process
++# exits 0: nothing may abort it.
++#
++# Prerequisites: make local
++set -uo pipefail
++
++SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
++ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
++BUILD_DIR="${TEST_BUILD_DIR:-$ROOT/build-local}"
++LIB="$BUILD_DIR/lib/libparcagpucupti.so"
++CUDA="$BUILD_DIR/lib/libcuda.so"
++V12="$BUILD_DIR/versioned-cupti/libcupti.so.12"
++V13="$BUILD_DIR/versioned-cupti/libcupti.so.13"
++TEST_BIN="$BUILD_DIR/bin/test_versioned_cupti"
++for f in "$LIB" "$CUDA" "$V12" "$V13" "$TEST_BIN"; do
++  [ -f "$f" ] || { echo "error: $f not found (run 'make local')" >&2; exit 1; }
++done
++
++TMP="$(mktemp -d)"
++trap 'rm -rf "$TMP"' EXIT
++# Each case gets a library directory with the mock driver and only the CUPTI
++# files it names. libparcagpucupti.so stays in the build directory, which has
++# no libcupti.so.12 or .13 to take as bundled.
++libdir() {
++  local dir="$TMP/$1"
++  shift
++  mkdir -p "$dir"
++  ln -s "$CUDA" "$dir/libcuda.so.1"
++  for f in "$@"; do ln -s "$f" "$dir/"; done
++  echo "$dir"
++}
++
++fail=0
++# check <name> <expected InitializeInjection> <expected stderr regex|""> <cmd>
++check() {
++  local name=$1 want=$2 pattern=$3
++  shift 3
++  local out err rc
++  out="$("$@" 2>"$TMP/stderr")"
++  rc=$?
++  err="$(cat "$TMP/stderr")"
++  if [ "$rc" -ne 0 ]; then
++    echo "FAIL: $name: exit status $rc"
++    fail=1
++  elif [ "$out" != "InitializeInjection=$want" ]; then
++    echo "FAIL: $name: got '$out', want InitializeInjection=$want"
++    fail=1
++  elif [ -n "$pattern" ] && ! grep -qE "$pattern" <<<"$err"; then
++    echo "FAIL: $name: stderr does not match '$pattern'"
++    fail=1
++  else
++    echo "PASS: $name"
++    return
++  fi
++  grep -v MOCK_ <<<"$err" | tail -5
++}
++
++dir="$(libdir v12 "$V12")"
++check "loads libcupti.so.12 from the library path" 1 "" \
++  env LD_LIBRARY_PATH="$dir" "$TEST_BIN" "$LIB"
++
++dir="$(libdir override "$V12")"
++check "loads libcupti.so.12 from TRITON_CUPTI_LIB_PATH" 1 "" \
++  env LD_LIBRARY_PATH="$(libdir driver-only)" TRITON_CUPTI_LIB_PATH="$dir" \
++  "$TEST_BIN" "$LIB"
++
++dir="$(libdir v13 "$V13")"
++check "skips libcupti.so.13 on a CUDA 12 driver" 0 \
++  "inactive: no libcupti found \(tried libcupti.so, libcupti.so.12\)" \
++  env LD_LIBRARY_PATH="$dir" "$TEST_BIN" "$LIB"
++
++dir="$(libdir app "$V12")"
++check "does not share the application's libcupti.so.12" 0 \
++  "inactive: no libcupti found.*libcupti.so.12 \(the application's" \
++  env LD_LIBRARY_PATH="$dir" "$TEST_BIN" "$LIB" "$dir/libcupti.so.12"
++
++dir="$(libdir none)"
++check "runs without CUPTI" 0 "inactive: no libcupti found" \
++  env LD_LIBRARY_PATH="$dir" "$TEST_BIN" "$LIB"
++
++exit "$fail"
+diff --git a/test/test_versioned_cupti.c b/test/test_versioned_cupti.c
+new file mode 100644
+index 0000000..9f34981
+--- /dev/null
++++ b/test/test_versioned_cupti.c
+@@ -0,0 +1,32 @@
++// test_versioned_cupti.c: loads libparcagpucupti.so as the CUDA driver does
++// and prints what InitializeInjection returned, then exits normally, so that
++// parcagpu's exit cleanup runs. Optionally loads a CUPTI first, as an
++// application with its own libcupti.so.12 does. Run by
++// test-versioned-cupti.sh, which sets up the library path for each case.
++#include <dlfcn.h>
++#include <stdio.h>
++
++int main(int argc, char **argv) {
++  if (argc != 2 && argc != 3) {
++    fprintf(stderr, "usage: %s <libparcagpucupti.so> [application CUPTI]\n",
++            argv[0]);
++    return 2;
++  }
++  if (argc == 3 && !dlopen(argv[2], RTLD_NOW | RTLD_GLOBAL)) {
++    fprintf(stderr, "FAIL: dlopen %s: %s\n", argv[2], dlerror());
++    return 2;
++  }
++  void *lib = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);
++  if (!lib) {
++    fprintf(stderr, "FAIL: dlopen %s: %s\n", argv[1], dlerror());
++    return 2;
++  }
++  int (*initFunc)(void) = (int (*)(void))dlsym(lib, "InitializeInjection");
++  if (!initFunc) {
++    fprintf(stderr, "FAIL: no InitializeInjection\n");
++    return 2;
++  }
++  printf("InitializeInjection=%d\n", initFunc());
++  fflush(stdout);
++  return 0;
++}

@@ -31,10 +31,10 @@ PC sampling needs metadata for modules loaded before the grant.
  6 files changed, 156 insertions(+), 25 deletions(-)
 
 diff --git a/README.md b/README.md
-index 1f06574..0a42a23 100644
+index 5b4783b..3101b95 100644
 --- a/README.md
 +++ b/README.md
-@@ -224,7 +224,10 @@ are no PC sampling state changes while any thread captures:
+@@ -225,7 +225,10 @@ are no PC sampling state changes while any thread captures:
  window, and agent configurations that must wait are retried.
  
  The cost: each window stalls other threads for 50-300 ms, gate or no gate. That
@@ -390,6 +390,3 @@ index 7cb5fd0..fb9685b 100644
  
  static void __pc_state_enabled(CUcontext ctx, uint32_t on);
  
--- 
-2.53.0
-

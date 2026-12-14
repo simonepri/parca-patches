@@ -31,10 +31,10 @@ as before; PARCAGPU_DEBUG still prints everything.
  create mode 100644 test/test_log_stderr.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 756d7cc..e31176c 100644
+index f6ed06e..5f49468 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -292,6 +292,24 @@ if(BUILD_TESTS)
+@@ -303,6 +303,24 @@ if(BUILD_TESTS)
          RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
      )
  
@@ -59,8 +59,8 @@ index 756d7cc..e31176c 100644
      add_executable(test_nvtx
          test/test_nvtx.c
      )
-@@ -390,6 +408,8 @@ if(BUILD_TESTS)
-         COMMAND ${PARCAGPU_TEST_BIN}/test_callback_name)
+@@ -403,6 +421,8 @@ if(BUILD_TESTS)
+         COMMAND ${PARCAGPU_TEST_BIN}/test_correlation_filter_expiry)
      parcagpu_test(graph-map-expiry LABELS unit
          COMMAND ${PARCAGPU_TEST_BIN}/test_graph_map_expiry)
 +    parcagpu_test(log-stderr LABELS unit
@@ -263,6 +263,3 @@ index 0000000..1721d73
 +  printf("ok\n");
 +  return 0;
 +}
--- 
-2.53.0
-

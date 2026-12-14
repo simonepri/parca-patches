@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:29:51 +0000
+Subject: [PATCH] fix: warn when CUPTI attributes none of a context's PC
+ samples
+
+CUPTI gives PC records only for modules it learned while PC sampling was
+enabled on their context, and counts samples in any other kernel as
+non-user. When every kernel of a context was launched before PC sampling
+was set up, PC sampling runs, CUPTI reports only non-user samples, and
+parcagpu emits nothing, with no sign of why.
+
+Warn once per context when a GetData returns no PCs but counts non-user
+samples.
+---
+ src/pc_sampling.cpp | 15 +++++++++++++++
+ src/pc_sampling.h   |  3 +++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
+index e587035..db7cba3 100644
+--- a/src/pc_sampling.cpp
++++ b/src/pc_sampling.cpp
+@@ -1363,6 +1363,21 @@ void PCSampling::collectData(CUcontext context) {
+                configureData->pcSamplingData.totalNumPcs,
+                configureData->pcSamplingData.remainingNumPcs);
+     if (res == CUPTI_SUCCESS) {
++      const auto &out = configureData->outputData;
++      // CUPTI gives PC records only for modules it learned while PC
++      // sampling was enabled on their context; it counts samples in any
++      // other kernel as non-user and drops them. A context whose kernels
++      // were all launched before PC sampling was set up then samples but
++      // reports nothing: say so once, instead of failing silently.
++      if (out.totalNumPcs == 0 && out.nonUsrKernelsTotalSamples > 0 &&
++          !contextNonUserWarned.contain(contextId)) {
++        contextNonUserWarned.insert(contextId);
++        PLOG_WARN(0, kLogComponent,
++                  "PC sampling on context %u: CUPTI attributes none of %lu "
++                  "samples; their kernels' modules loaded before PC sampling "
++                  "was set up, so CUPTI counts them as non-user kernels",
++                  contextId, (unsigned long)out.nonUsrKernelsTotalSamples);
++      }
+       processPCSamplingData(configureData);
+       continue;
+     }
+diff --git a/src/pc_sampling.h b/src/pc_sampling.h
+index d2a5e0c..bbe4a5a 100644
+--- a/src/pc_sampling.h
++++ b/src/pc_sampling.h
+@@ -283,6 +283,9 @@ private:
+   // success from enable/start there and fails only GetData/Stop with
+   // CUPTI_ERROR_UNKNOWN; we stop and never restart those contexts.
+   proton::ThreadSafeSet<uint32_t> contextUnavailable;
++  // Contexts already warned that CUPTI attributes none of their samples
++  // (collectData).
++  proton::ThreadSafeSet<uint32_t> contextNonUserWarned;
+   // Configuration gen each context was last re-armed for (prepare()).
+   proton::ThreadSafeMap<uint32_t, uint64_t> contextRearmGen;
+   std::mutex reconfigMutex{}; // one prepare() re-configures at a time
