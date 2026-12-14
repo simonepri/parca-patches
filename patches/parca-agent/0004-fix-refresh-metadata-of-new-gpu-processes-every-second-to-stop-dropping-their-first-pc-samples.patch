@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:35:24 +0000
+Subject: [PATCH] fix: tell new GPU processes to refresh their metadata every
+ second
+
+parcagpu re-emits cubins, the stall reason map and gpu_config when one of
+its probes' USDT semaphore counts goes up, but the kernel bumps a count
+only for the first consumer. An agent that attaches next to another
+profiler then gets no cubins until the process's next metadata refresh,
+30 s by default, and drops every PC sample it reads till then as not in
+cache.
+
+For its first 30 s under this agent, a process is now told a metadata
+refresh of at most 1 s, then the configured period again. The window
+starts when control starts, which is a few seconds before the probes
+attach.
+
+For its first join window a process is told a 1 s metadata refresh, or the
+configured period where that is shorter; then the configured period. A
+process that appears later gets its own window.
+---
+ parcagpu/control/scheduler.go      | 27 ++++++++++++++++---
+ parcagpu/control/scheduler_test.go | 42 +++++++++++++++++++++++++++++-
+ 2 files changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/parcagpu/control/scheduler.go b/parcagpu/control/scheduler.go
+index 0d1a802..a75657c 100644
+--- a/parcagpu/control/scheduler.go
++++ b/parcagpu/control/scheduler.go
+@@ -62,6 +62,18 @@ type procSettings struct {
+ 	blockingThresholdUs uint32
+ }
+ 
++// joinRefresh is the metadata refresh period a process is told for its first
++// joinWindow under this agent. parcagpu re-emits cubins, the stall reason map
++// and gpu_config when a probe's USDT semaphore count goes up, but the kernel
++// bumps it only for the first consumer: with another profiler already
++// attached, this agent's probes would get them only at the process's next
++// refresh (30 s by default), and drop the PC samples it reads till then. The
++// window starts when control does; the probes attach some seconds later.
++const (
++	joinRefresh = time.Second
++	joinWindow  = 30 * time.Second
++)
++
+ // v3Schema is the schema version that added pc_hw_buffer_mb,
+ // metadata_refresh_ms and blocking_threshold_us.
+ const v3Schema = 3
+@@ -150,6 +162,7 @@ type schedProc struct {
+ 	id         Identity
+ 	written    []byte // last payload written, nil before the first
+ 	writtenGen uint64
++	seen       time.Time // first tick with the process
+ 
+ 	// Set by tick from id.
+ 	workload int // rule index; -1 = none
+@@ -308,7 +321,7 @@ func (s *scheduler) tick(now time.Time) {
+ 	for key, t := range s.turns {
+ 		s.advance(key, t, cands[key], now)
+ 	}
+-	s.write()
++	s.write(now)
+ 	for key, t := range s.turns {
+ 		s.holderGauge.WithLabelValues(key).Set(float64(t.pid))
+ 		if t.pid == 0 && len(cands[key]) == 0 {
+@@ -393,8 +406,9 @@ func (s *scheduler) match() {
+ }
+ 
+ // write sends each process the configuration its turns call for, where it
+-// changed.
+-func (s *scheduler) write() {
++// changed, with a metadata refresh of at most joinRefresh for its first
++// joinWindow.
++func (s *scheduler) write(now time.Time) {
+ 	masks := map[int]uint32{}
+ 	for key, t := range s.turns {
+ 		if p := s.procs[t.pid]; p != nil && !t.releasing {
+@@ -402,6 +416,9 @@ func (s *scheduler) write() {
+ 		}
+ 	}
+ 	for pid, p := range s.procs {
++		if p.seen.IsZero() {
++			p.seen = now
++		}
+ 		cfg := ctlConfig{
+ 			Pc_sampling_devices:   masks[pid],
+ 			Pc_sampling_factor:    p.settings.factor,
+@@ -416,6 +433,10 @@ func (s *scheduler) write() {
+ 		if p.schema >= v3Schema {
+ 			cfg.Pc_hw_buffer_mb = p.settings.pcHWBufferMB
+ 			cfg.Metadata_refresh_ms = p.settings.metadataRefreshMs
++			if r := uint32(joinRefresh.Milliseconds()); now.Sub(p.seen) < joinWindow &&
++				(cfg.Metadata_refresh_ms == 0 || cfg.Metadata_refresh_ms > r) {
++				cfg.Metadata_refresh_ms = r
++			}
+ 			cfg.Blocking_threshold_us = p.settings.blockingThresholdUs
+ 		}
+ 		var b bytes.Buffer
+diff --git a/parcagpu/control/scheduler_test.go b/parcagpu/control/scheduler_test.go
+index b13aad8..ac70840 100644
+--- a/parcagpu/control/scheduler_test.go
++++ b/parcagpu/control/scheduler_test.go
+@@ -264,7 +264,9 @@ func TestSingleCandidate(t *testing.T) {
+ 	for i := 0; i < 60; i++ {
+ 		h.step(time.Second)
+ 	}
+-	if !a.on("A") || a.writes != 1 {
++	// The second write ends the join window's short metadata refresh (the
++	// incapable process's schema has no such knob).
++	if !a.on("A") || a.writes != 2 {
+ 		t.Errorf("on %v after %d writes", a.on("A"), a.writes)
+ 	}
+ 	if f := h.procs[1]; f.writes != 1 || f.cfg.Pc_sampling_devices != 0 {
+@@ -524,6 +526,7 @@ func TestV3KnobsBySchema(t *testing.T) {
+ 	h.s.cfg.pcHWBufferMB, h.s.cfg.metadataRefreshMs, h.s.cfg.blockingThresholdUs = 64, 5000, 50
+ 	h.s.cfg.features = featureBlockingCalls
+ 	h.step(250 * time.Millisecond)
++	h.step(joinWindow)
+ 	if c := cur.cfg; c.Pc_hw_buffer_mb != 64 || c.Metadata_refresh_ms != 5000 || c.Blocking_threshold_us != 50 {
+ 		t.Errorf("schema 3: %+v", c)
+ 	}
+@@ -557,3 +560,40 @@ func TestForeignRegionTakesNoTurn(t *testing.T) {
+ 		t.Errorf("hand-over timeouts %v, want 0", got)
+ 	}
+ }
++
++// A process is told to refresh its metadata every joinRefresh for its first
++// joinWindow under this agent, so that probes this agent attached next to
++// another profiler's get cubins within a second; then the configured period,
++// or the process's own (0). A shorter configured period stays.
++func TestJoinRefresh(t *testing.T) {
++	join := uint32(joinRefresh.Milliseconds())
++	for _, tc := range []struct {
++		name             string
++		configured, want uint32
++	}{{"default", 0, join}, {"longer", 60000, join}, {"shorter", 500, 500}} {
++		t.Run(tc.name, func(t *testing.T) {
++			first := proc(10, "A")
++			h := newHarness(t, ScopeGPU, first)
++			h.s.cfg.metadataRefreshMs = tc.configured
++			h.step(250 * time.Millisecond)
++			if got := first.cfg.Metadata_refresh_ms; got != tc.want {
++				t.Errorf("first tick: metadata_refresh_ms %d, want %d", got, tc.want)
++			}
++			h.step(joinWindow / 2)
++			// A process that appears later gets its own window.
++			late := proc(20, "B")
++			h.procs = append(h.procs, late)
++			h.step(joinWindow/2 + time.Millisecond)
++			if got := first.cfg.Metadata_refresh_ms; got != tc.configured {
++				t.Errorf("after the window: metadata_refresh_ms %d, want %d", got, tc.configured)
++			}
++			if got := late.cfg.Metadata_refresh_ms; got != tc.want {
++				t.Errorf("late process: metadata_refresh_ms %d, want %d", got, tc.want)
++			}
++			h.step(joinWindow)
++			if got := late.cfg.Metadata_refresh_ms; got != tc.configured {
++				t.Errorf("late process after its window: metadata_refresh_ms %d, want %d", got, tc.configured)
++			}
++		})
++	}
++}
+-- 
+2.53.0
+

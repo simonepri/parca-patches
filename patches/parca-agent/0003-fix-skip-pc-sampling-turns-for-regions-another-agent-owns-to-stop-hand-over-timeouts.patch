@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:35:24 +0000
+Subject: [PATCH] fix: skip PC sampling turns for processes whose region
+ another agent owns
+
+When two agents run on a node, each sees every parcagpu process, but only
+one of them owns a process's control region. The other still counts the
+process as a candidate and gives it a turn. Its writes then fail with
+"procctl: not the region owner" (243 failures in a 75 s run), the process
+never confirms a hand-over, and the GPU's turn stays with it until each
+hand-over times out, while the processes this agent does control wait.
+
+Leave a process out of the candidates while this agent doesn't own its
+region, through the procctl client's Owned. It takes turns again once
+this agent owns the region.
+
+TestForeignRegionTakesNoTurn runs the scheduler over three processes on
+one GPU, one of which another agent owns (its writes fail and Owned is
+false). Over 40 turns the foreign process must never hold the turn, the
+two owned processes must both sample, and no hand-over may time out.
+Without the fix the foreign process gets a turn and holds it.
+---
+ parcagpu/control/scheduler.go      | 10 +++++++++-
+ parcagpu/control/scheduler_test.go | 32 ++++++++++++++++++++++++++++++
+ 2 files changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/parcagpu/control/scheduler.go b/parcagpu/control/scheduler.go
+index 6001675..0d1a802 100644
+--- a/parcagpu/control/scheduler.go
++++ b/parcagpu/control/scheduler.go
+@@ -133,6 +133,10 @@ func (c *schedConfig) label(i int) string {
+ // target receives configuration; a *procctl.Client.
+ type target interface {
+ 	Write(payload []byte) (uint64, error)
++	// Owned reports whether this agent owns the process's region, so that
++	// its writes take effect. Another agent (a second instance on the node,
++	// say) may own it.
++	Owned() bool
+ }
+ 
+ // schedProc is one process as the scheduler sees it.
+@@ -258,7 +262,11 @@ func sampling(p *schedProc, mask uint32) bool {
+ func (s *scheduler) candidates(now time.Time) map[string][]int {
+ 	out := map[string][]int{}
+ 	for pid, p := range s.procs {
+-		if p.settings.noPCSampling || p.state.Pc_capable == 0 || now.Sub(p.lastActive) > activityWindow {
++		// A process whose region another agent owns can't be told to start
++		// or stop: given a turn, it would hold it forever (every hand-over
++		// times out) while the processes this agent does control wait.
++		if p.settings.noPCSampling || p.state.Pc_capable == 0 || now.Sub(p.lastActive) > activityWindow ||
++			!p.t.Owned() {
+ 			continue
+ 		}
+ 		for i := range p.state.Devices[:p.state.Num_devices] {
+diff --git a/parcagpu/control/scheduler_test.go b/parcagpu/control/scheduler_test.go
+index 33007c9..b13aad8 100644
+--- a/parcagpu/control/scheduler_test.go
++++ b/parcagpu/control/scheduler_test.go
+@@ -16,6 +16,7 @@ package control
+ import (
+ 	"bytes"
+ 	"encoding/binary"
++	"errors"
+ 	"io"
+ 	"log/slog"
+ 	"slices"
+@@ -40,9 +41,15 @@ type fakeProc struct {
+ 	gen, applied uint64
+ 	cfg          ctlConfig
+ 	writes       int
++	foreign      bool // another agent owns the region: writes fail
+ }
+ 
++func (f *fakeProc) Owned() bool { return !f.foreign }
++
+ func (f *fakeProc) Write(b []byte) (uint64, error) {
++	if f.foreign {
++		return 0, errors.New("procctl: not the region owner")
++	}
+ 	f.gen += 2
+ 	f.writes++
+ 	if !f.stuck {
+@@ -525,3 +532,28 @@ func TestV3KnobsBySchema(t *testing.T) {
+ 		t.Errorf("schema 2: %+v", c)
+ 	}
+ }
++
++// A process whose region another agent owns never takes a turn: it couldn't
++// be told to start or stop, so it would hold the GPU while the processes this
++// agent controls wait (every hand-over timing out).
++func TestForeignRegionTakesNoTurn(t *testing.T) {
++	foreign := proc(10, "A")
++	foreign.foreign = true
++	h := newHarness(t, ScopeGPU, foreign, proc(20, "A"), proc(30, "A"))
++	seen := map[int]bool{}
++	for i := 0; i < 40*4; i++ {
++		h.step(250 * time.Millisecond)
++		if p := h.sampler("A"); p != 0 {
++			seen[p] = true
++		}
++		if got := h.s.turns["GPU-41000000-0000-0000-0000-000000000000"]; got != nil && got.pid == 10 {
++			t.Fatalf("at %v: the foreign process holds the turn", h.now)
++		}
++	}
++	if !seen[20] || !seen[30] {
++		t.Errorf("owned processes sampled: %v, want 20 and 30", seen)
++	}
++	if got := testutil.ToFloat64(h.s.timeouts); got != 0 {
++		t.Errorf("hand-over timeouts %v, want 0", got)
++	}
++}
+-- 
+2.53.0
+
