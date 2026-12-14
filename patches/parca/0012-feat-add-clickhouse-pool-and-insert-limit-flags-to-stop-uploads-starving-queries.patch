@@ -1,0 +1,272 @@
+From de9ed0e2b2602f04c752235e7e9f2205f71c445e Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:34:59 +0000
+Subject: [PATCH] pkg/clickhouse: add flags for the connection pool and
+ concurrent inserts
+
+The ClickHouse backend opens its connection with the driver's defaults:
+10 connections shared by inserts and queries, and 30 seconds both to dial
+and to wait for a free connection. Neither can be changed, and nothing
+keeps inserts from taking every connection, so a burst of agent uploads
+makes queries wait out the 30 seconds and fail, and slow queries make
+uploads queue past their callers' deadlines.
+
+--clickhouse-max-open-conns and --clickhouse-dial-timeout set the pool
+size and the wait. --clickhouse-max-concurrent-inserts caps the batches
+in progress; set below the pool size, it leaves connections for queries.
+A batch gives back its insert slot whenever the driver gives back its
+connection: on Send, Abort, Close, or a failed Append. The defaults keep
+today's behaviour.
+---
+ pkg/clickhouse/client.go              | 72 +++++++++++++++++++--
+ pkg/clickhouse/client_inserts_test.go | 92 +++++++++++++++++++++++++++
+ pkg/parca/parca.go                    |  8 +++
+ 3 files changed, 168 insertions(+), 4 deletions(-)
+ create mode 100644 pkg/clickhouse/client_inserts_test.go
+
+diff --git a/pkg/clickhouse/client.go b/pkg/clickhouse/client.go
+index d96c7ac..58dbe1e 100644
+--- a/pkg/clickhouse/client.go
++++ b/pkg/clickhouse/client.go
+@@ -17,6 +17,8 @@ import (
+ 	"context"
+ 	"crypto/tls"
+ 	"fmt"
++	"sync"
++	"time"
+ 
+ 	"github.com/ClickHouse/clickhouse-go/v2"
+ 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+@@ -24,6 +26,14 @@ import (
+ 
+ // Config holds ClickHouse connection configuration.
+ type Config struct {
++	// MaxOpenConns caps the open connections that inserts and queries share; zero keeps the driver's default.
++	MaxOpenConns int
++	// DialTimeout bounds both opening a connection and waiting for a free one; zero keeps the driver's default.
++	DialTimeout time.Duration
++	// MaxConcurrentInserts caps the batches being prepared and sent at once, so a burst of uploads cannot take every
++	// connection and starve queries; zero means no limit.
++	MaxConcurrentInserts int
++
+ 	Address  string
+ 	Database string
+ 	Username string
+@@ -36,6 +46,8 @@ type Config struct {
+ type Client struct {
+ 	conn driver.Conn
+ 	cfg  Config
++	// inserts holds one slot per batch in progress when MaxConcurrentInserts is set.
++	inserts chan struct{}
+ }
+ 
+ // NewClient creates a new ClickHouse client with the given configuration.
+@@ -50,6 +62,8 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
+ 			Password: cfg.Password,
+ 		},
+ 	}
++	opts.MaxOpenConns = cfg.MaxOpenConns
++	opts.DialTimeout = cfg.DialTimeout
+ 
+ 	if cfg.Secure {
+ 		opts.TLS = &tls.Config{}
+@@ -76,10 +90,14 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
+ 		return nil, fmt.Errorf("failed to open ClickHouse connection with database: %w", err)
+ 	}
+ 
+-	return &Client{
++	c := &Client{
+ 		conn: conn,
+ 		cfg:  cfg,
+-	}, nil
++	}
++	if cfg.MaxConcurrentInserts > 0 {
++		c.inserts = make(chan struct{}, cfg.MaxConcurrentInserts)
++	}
++	return c, nil
+ }
+ 
+ // Close closes the ClickHouse connection.
+@@ -134,7 +152,53 @@ func (c *Client) Exec(ctx context.Context, query string, args ...interface{}) er
+ 	return c.conn.Exec(ctx, query, args...)
+ }
+ 
+-// PrepareBatch prepares a batch for insertion.
++// PrepareBatch prepares a batch for insertion. With MaxConcurrentInserts set, it first waits for an insert slot,
++// which the batch gives back when it is sent, aborted, closed, or fails to append a row.
+ func (c *Client) PrepareBatch(ctx context.Context, query string) (driver.Batch, error) {
+-	return c.conn.PrepareBatch(ctx, query)
++	if c.inserts == nil {
++		return c.conn.PrepareBatch(ctx, query)
++	}
++
++	select {
++	case c.inserts <- struct{}{}:
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++	release := sync.OnceFunc(func() { <-c.inserts })
++
++	batch, err := c.conn.PrepareBatch(ctx, query)
++	if err != nil {
++		release()
++		return nil, err
++	}
++	return &limitedBatch{Batch: batch, release: release}, nil
++}
++
++// limitedBatch gives back its insert slot whenever the driver releases the batch's connection.
++type limitedBatch struct {
++	driver.Batch
++	release func()
++}
++
++func (b *limitedBatch) Append(v ...any) error {
++	err := b.Batch.Append(v...)
++	if err != nil {
++		b.release()
++	}
++	return err
++}
++
++func (b *limitedBatch) Send() error {
++	defer b.release()
++	return b.Batch.Send()
++}
++
++func (b *limitedBatch) Abort() error {
++	defer b.release()
++	return b.Batch.Abort()
++}
++
++func (b *limitedBatch) Close() error {
++	defer b.release()
++	return b.Batch.Close()
+ }
+diff --git a/pkg/clickhouse/client_inserts_test.go b/pkg/clickhouse/client_inserts_test.go
+new file mode 100644
+index 0000000..e5e738c
+--- /dev/null
++++ b/pkg/clickhouse/client_inserts_test.go
+@@ -0,0 +1,92 @@
++// Copyright 2024-2026 The Parca Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package clickhouse
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
++)
++
++// fakeConn hands out fake batches; any other driver.Conn method panics through the nil embedded interface.
++type fakeConn struct{ driver.Conn }
++
++func (fakeConn) PrepareBatch(context.Context, string, ...driver.PrepareBatchOption) (driver.Batch, error) {
++	return fakeBatch{}, nil
++}
++
++var errAppend = errors.New("append failed")
++
++// fakeBatch fails Append with errAppend and succeeds at everything else.
++type fakeBatch struct{ driver.Batch }
++
++func (fakeBatch) Append(...any) error { return errAppend }
++func (fakeBatch) Send() error         { return nil }
++func (fakeBatch) Abort() error        { return nil }
++func (fakeBatch) Close() error        { return nil }
++
++func newLimitedClient(limit int) *Client {
++	return &Client{conn: fakeConn{}, inserts: make(chan struct{}, limit)}
++}
++
++// waitTimesOut reports whether PrepareBatch blocks until a short deadline because every insert slot is taken.
++func waitTimesOut(t *testing.T, c *Client) bool {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
++	defer cancel()
++	_, err := c.PrepareBatch(ctx, "INSERT INTO t")
++	return errors.Is(err, context.DeadlineExceeded)
++}
++
++func TestPrepareBatchWaitsForAnInsertSlot(t *testing.T) {
++	for name, finish := range map[string]func(driver.Batch){
++		"send":           func(b driver.Batch) { _ = b.Send() },
++		"abort":          func(b driver.Batch) { _ = b.Abort() },
++		"close":          func(b driver.Batch) { _ = b.Close() },
++		"append error":   func(b driver.Batch) { _ = b.Append(1) },
++		"finished twice": func(b driver.Batch) { _ = b.Append(1); _ = b.Send() },
++	} {
++		t.Run(name, func(t *testing.T) {
++			c := newLimitedClient(1)
++			batch, err := c.PrepareBatch(context.Background(), "INSERT INTO t")
++			if err != nil {
++				t.Fatalf("PrepareBatch() error = %v", err)
++			}
++			if !waitTimesOut(t, c) {
++				t.Fatal("second PrepareBatch() did not wait while the only slot was taken")
++			}
++
++			finish(batch)
++
++			if waitTimesOut(t, c) {
++				t.Fatal("PrepareBatch() still waits after the first batch finished")
++			}
++			if len(c.inserts) != 1 {
++				t.Fatalf("slots in use = %d, want 1 (the batch just prepared)", len(c.inserts))
++			}
++		})
++	}
++}
++
++func TestPrepareBatchWithoutLimitDoesNotWait(t *testing.T) {
++	c := &Client{conn: fakeConn{}}
++	for i := 0; i < 3; i++ {
++		if _, err := c.PrepareBatch(context.Background(), "INSERT INTO t"); err != nil {
++			t.Fatalf("PrepareBatch() error = %v", err)
++		}
++	}
++}
+diff --git a/pkg/parca/parca.go b/pkg/parca/parca.go
+index ec99d61..831e51d 100644
+--- a/pkg/parca/parca.go
++++ b/pkg/parca/parca.go
+@@ -177,6 +177,10 @@ type FlagsDebuginfod struct {
+ 
+ // FlagsClickHouse configures the ClickHouse storage backend.
+ type FlagsClickHouse struct {
++	MaxOpenConns         int           `kong:"help='Maximum number of open ClickHouse connections, shared by inserts and queries.',default='10',hidden=''"`
++	DialTimeout          time.Duration `kong:"help='Maximum time to open a ClickHouse connection or to wait for a free one when all are in use.',default='30s',hidden=''"`
++	MaxConcurrentInserts int           `kong:"help='Maximum number of concurrent ClickHouse inserts; 0 means no limit. Keep it below --clickhouse-max-open-conns so queries always find a connection.',default='0',hidden=''"`
++
+ 	Enabled  bool   `kong:"help='Enable ClickHouse storage backend instead of FrostDB.',default='false',hidden=''"`
+ 	Address  string `kong:"help='ClickHouse server address.',default='localhost:9000',hidden=''"`
+ 	Database string `kong:"help='ClickHouse database name.',default='parca',hidden=''"`
+@@ -343,6 +347,10 @@ func Run(ctx context.Context, logger log.Logger, reg *prometheus.Registry, flags
+ 		level.Info(logger).Log("msg", "initializing ClickHouse storage backend", "address", flags.Hidden.ClickHouse.Address)
+ 
+ 		chClient, err = clickhouse.NewClient(ctx, clickhouse.Config{
++			MaxOpenConns:         flags.Hidden.ClickHouse.MaxOpenConns,
++			DialTimeout:          flags.Hidden.ClickHouse.DialTimeout,
++			MaxConcurrentInserts: flags.Hidden.ClickHouse.MaxConcurrentInserts,
++
+ 			Address:  flags.Hidden.ClickHouse.Address,
+ 			Database: flags.Hidden.ClickHouse.Database,
+ 			Username: flags.Hidden.ClickHouse.Username,
+-- 
+2.53.0
+

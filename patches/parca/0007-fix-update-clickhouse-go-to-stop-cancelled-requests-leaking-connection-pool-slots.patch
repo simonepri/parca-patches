@@ -1,0 +1,52 @@
+From c5a390484b92c487e7e27de2fa86162c156baded Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:09:27 +0000
+Subject: [PATCH] build(deps): update clickhouse-go to v2.44.0 to stop leaking
+ pool slots
+
+clickhouse-go v2.43.0 takes a slot from its open connection semaphore
+before it checks the idle pool, and when the idle pool returns the
+context's error, acquire returns without giving the slot back. Every
+call whose context is cancelled at that moment, such as an ingest
+request past its client's deadline, leaks one slot for the life of the
+process. Once all MaxOpenConns slots (10 by default) are gone, every
+insert and query waits out the dial timeout and fails with "clickhouse:
+acquire conn timeout", and only a restart recovers.
+
+v2.44.0 releases the slot on that path
+(ClickHouse/clickhouse-go#1759) and also releases the connection when
+batch.Close fails (ClickHouse/clickhouse-go#1795). No Parca code changes.
+---
+ go.mod | 2 +-
+ go.sum | 2 ++
+ 2 files changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/go.mod b/go.mod
+index f799364..2cdc50a 100644
+--- a/go.mod
++++ b/go.mod
+@@ -5,7 +5,7 @@ go 1.26.0
+ require (
+ 	cloud.google.com/go/compute/metadata v0.9.0
+ 	cloud.google.com/go/storage v1.61.3
+-	github.com/ClickHouse/clickhouse-go/v2 v2.43.0
++	github.com/ClickHouse/clickhouse-go/v2 v2.44.0
+ 	github.com/alecthomas/kong v0.9.0
+ 	github.com/apache/arrow-go/v18 v18.5.2
+ 	github.com/cenkalti/backoff/v4 v4.3.0
+diff --git a/go.sum b/go.sum
+index fc3cc52..f4b1ff6 100644
+--- a/go.sum
++++ b/go.sum
+@@ -55,6 +55,8 @@ github.com/ClickHouse/ch-go v0.71.0 h1:bUdZ/EZj/LcVHsMqaRUP2holqygrPWQKeMjc6nZoy
+ github.com/ClickHouse/ch-go v0.71.0/go.mod h1:NwbNc+7jaqfY58dmdDUbG4Jl22vThgx1cYjBw0vtgXw=
+ github.com/ClickHouse/clickhouse-go/v2 v2.43.0 h1:fUR05TrF1GyvLDa/mAQjkx7KbgwdLRffs2n9O3WobtE=
+ github.com/ClickHouse/clickhouse-go/v2 v2.43.0/go.mod h1:o6jf7JM/zveWC/PP277BLxjHy5KjnGX/jfljhM4s34g=
++github.com/ClickHouse/clickhouse-go/v2 v2.44.0 h1:9pxs5pRwIvhni5BDRPn/n5A8DeUod5TnBaeulFBX8EQ=
++github.com/ClickHouse/clickhouse-go/v2 v2.44.0/go.mod h1:giJfUVlMkcfUEPVfRpt51zZaGEx9i17gCos8gBl392c=
+ github.com/Code-Hex/go-generics-cache v1.5.1 h1:6vhZGc5M7Y/YD8cIUcY8kcuQLB4cHR7U+0KMqAA0KcU=
+ github.com/Code-Hex/go-generics-cache v1.5.1/go.mod h1:qxcC9kRVrct9rHeiYpFWSoW1vxyillCVzX13KZG8dl4=
+ github.com/DataDog/datadog-go v3.2.0+incompatible/go.mod h1:LButxg5PwREeZtORoXG3tL4fMGNddJ+vMq1mwgfaqoQ=
+-- 
+2.53.0
+
