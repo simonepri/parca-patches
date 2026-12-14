@@ -1,0 +1,431 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:41:14 +0000
+Subject: [PATCH] fix: keep PC sampling from hanging NCCL ranks
+
+While a context samples (KERNEL_SERIALIZED), CUPTI makes each kernel launch
+wait until that kernel finishes: a 50 ms kernel launched inside a window
+took 55.8 ms to launch. And opening a window waits for the context to go
+idle with cuCtxSynchronize, which has no timeout. Both hang a process whose
+GPU work waits for another process that waits for it on the CPU. Two ranks,
+rank 0 enqueues an NCCL all-reduce then meets rank 1 at a gloo barrier,
+rank 1 enqueues its side after the barrier: with PARCAGPU_PC_SAMPLING_RATE
+set, rank 0 hung in 15 of 15 runs at rate 5000 and 2 of 5 at the default
+rate, inside cuLaunchKernelEx of the NCCL kernel (in CUPTI) or in the
+window's cuCtxSynchronize; without PC sampling it finished every time.
+
+Launch NCCL kernels (symbol name containing "nccl") outside windows: close
+an open window at the launch's ENTER, and never open one on it. Wait for
+the context to go idle on a helper thread for at most 100 ms; if it isn't,
+open no window this time, and while that wait is still pending, open none
+without waiting. The helper thread starts when PC sampling is set up, so no
+thread is created inside a CUDA callback. The idle wait alone still hung 10
+of 10 runs and the NCCL rule alone 6 of 6; together 0 of 40, and the
+processes still collected PC samples.
+
+When the agent's configuration stops allowing PC sampling on a context
+(it revokes a grant, or takes over a process that samples because the
+environment asks), applying it disables PC sampling there with
+cuptiPCSamplingDisable, and reconfiguring a context does the same.
+cuptiPCSamplingDisable waits for the context's GPU work to finish, with
+no timeout. Two ranks, rank 0 enqueues an NCCL all-reduce and meets
+rank 1 at a gloo barrier, rank 1 enqueues its side after the barrier:
+with PC sampling on and an agent attached, rank 0 hung in
+cuptiPCSamplingDisable under applyAgentConfig in 5 of 10 runs, with the
+NCCL kernel waiting for rank 1; with agent control off it finished 10
+of 10.
+
+Before disabling PC sampling on a context, wait for it to go idle on
+the helper thread the window start already uses, for at most 100 ms.
+Wait after closing the gate, not before: with the wait first, the
+application can queue an NCCL kernel between the idle check and the
+disable, and the disable then waits for it. cuCtxSynchronize is exempt
+from the gate, so the helper thread is not held there. If the context
+isn't idle, the configuration stays committed but not done, and a later
+poll applies it again, as when the gate doesn't close; a
+reconfiguration waits for a later launch.
+---
+ src/cupti.cpp            |  24 +++++++-
+ src/pc_sampling.cpp      | 121 ++++++++++++++++++++++++++++++++++++++-
+ src/pc_sampling.h        |   6 ++
+ test/mock_cuda.c         |  15 ++++-
+ test/test-pc-contexts.sh |  20 ++++++-
+ test/test_cupti_prof.c   |  12 ++++
+ 6 files changed, 191 insertions(+), 7 deletions(-)
+
+diff --git a/src/cupti.cpp b/src/cupti.cpp
+index 2fc0274..1146e5c 100644
+--- a/src/cupti.cpp
++++ b/src/cupti.cpp
+@@ -257,6 +257,15 @@ public:
+   static bool captureFree() { return g_streamCaptures.load() == 0; }
+ };
+ 
++// A kernel that waits for other processes: NCCL's collectives and
++// point-to-point kernels. While its context samples, CUPTI's serialized mode
++// makes the launch wait until the kernel finishes, which may be never if the
++// peer waits for this thread first (on a CPU barrier, say).
++static bool waitsForPeers(const CUpti_CallbackData *cbdata) {
++  const char *name = cbdata->symbolName;
++  return name && strstr(name, "nccl") != nullptr;
++}
++
+ static bool isBeginCapture(CUpti_CallbackId cbid) {
+   switch (cbid) {
+   case CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture:
+@@ -948,6 +957,8 @@ public:
+     parcagpu::agentCtlSetEnvHWBuffer(parcagpu::pcHardwareBufferMB(0));
+     parcagpu::agentCtlSetEnvFeatures(PARCAGPU_FEATURE_KERNEL_STATS);
+     if (pcSamplingEnabled) {
++      // Here, not inside a CUDA callback, where no thread may be created.
++      parcagpu::PCSampling::startIdleWaiter();
+       PLOG_DEBUG(kLogComponent, "PC sampling enabled (serialized mode)");
+     } else {
+       PLOG_DEBUG(kLogComponent,
+@@ -1757,7 +1768,18 @@ private:
+             // Sample if the agent's configuration grants this context's
+             // device, or with no agent configuration if the environment asks.
+             const AgentConfig cfg = agentCtlConfig();
+-            if (isKernelLaunchCb &&
++            // Such a kernel launches outside windows: close an open one
++            // first, and don't open one on it.
++            const bool peerKernel = isKernelLaunchCb && waitsForPeers(cbdata);
++            if (peerKernel && profiler.pcSampling.isSampling(cbdata->context)) {
++              PLOG_DEBUG(kLogComponent,
++                         "PC sampling: closing the window on ctx=%p before "
++                         "%s",
++                         cbdata->context, cbdata->symbolName);
++              if (profiler.pcSampling.stop(cbdata->context) && !cfg.active)
++                controllerMaybeUpdate();
++            }
++            if (isKernelLaunchCb && !peerKernel &&
+                 (cfg.active || profiler.pcSampling.envSampling) &&
+                 g_streamCaptures.load(std::memory_order_relaxed) == 0) {
+               auto &st = g_pcSamplingState;
+diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
+index 7fe2182..b416223 100644
+--- a/src/pc_sampling.cpp
++++ b/src/pc_sampling.cpp
+@@ -12,11 +12,14 @@
+ #include "probes.h"
+ #include "profiling_access.h"
+ #include <algorithm>
++#include <chrono>
++#include <condition_variable>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <memory>
+ #include <stdexcept>
++#include <thread>
+ #include <tuple>
+ 
+ namespace {
+@@ -696,6 +699,103 @@ void PCSampling::initialize(CUcontext context, uint32_t factor,
+     loadedConfigs.push_back(cfg);
+ }
+ 
++namespace {
++
++// How long a launch opening a window waits for its context to go idle.
++constexpr uint64_t kIdleWaitNs = 100'000'000ULL;
++
++// Waits for a context to go idle (cuCtxSynchronize, which has no timeout) on
++// a helper thread, so that the launching thread waits at most a bound. The
++// GPU may be busy with work that only finishes once this thread moves on:
++// an NCCL kernel whose peer process waits for this one on the CPU.
++class IdleWaiter {
++public:
++  // Starts the helper thread; once only.
++  void start() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (started_)
++      return;
++    started_ = true;
++    try {
++      std::thread([this] { run(); }).detach();
++      running_ = true;
++    } catch (...) {
++    }
++  }
++
++  // True if ctx went idle within timeoutNs. False if not, or at once while
++  // an earlier wait is still in progress.
++  bool wait(CUcontext ctx, uint64_t timeoutNs) {
++    std::unique_lock<std::mutex> lock(mutex_);
++    if (pending_ || waiting_)
++      return false;
++    if (!running_) {
++      lock.unlock();
++      proton::cuda::ctxSynchronize<false>();
++      return true;
++    }
++    pending_ = ctx;
++    cv_.notify_all();
++    return cv_.wait_for(lock, std::chrono::nanoseconds(timeoutNs),
++                        [this] { return !pending_ && !waiting_; });
++  }
++
++private:
++  void run() {
++    InternalScope internal; // its driver calls aren't the application's
++    std::unique_lock<std::mutex> lock(mutex_);
++    for (;;) {
++      cv_.wait(lock, [this] { return pending_ != nullptr; });
++      CUcontext ctx = pending_;
++      pending_ = nullptr;
++      waiting_ = true;
++      lock.unlock();
++      if (agentCtlPushContext(ctx)) {
++        proton::cuda::ctxSynchronize<false>();
++        agentCtlPopContext();
++      }
++      lock.lock();
++      waiting_ = false;
++      cv_.notify_all();
++    }
++  }
++
++  std::mutex mutex_;
++  std::condition_variable cv_;
++  CUcontext pending_ = nullptr; // a wait asked for, not yet taken
++  bool waiting_ = false;        // the helper is synchronizing
++  bool started_ = false;
++  bool running_ = false;
++};
++
++// Never destroyed: its thread may still wait on it at exit.
++IdleWaiter &idleWaiter() {
++  static IdleWaiter *w = new IdleWaiter;
++  return *w;
++}
++
++} // namespace
++
++void PCSampling::startIdleWaiter() { idleWaiter().start(); }
++
++namespace {
++
++// Disabling PC sampling on a context (cuptiPCSamplingDisable) waits for its
++// GPU work to finish, with no timeout, as starting it does. Work that waits
++// for another process (an NCCL kernel whose peer waits for this one on the
++// CPU) may not finish until this thread goes on, so wait for idle the same
++// bounded way first; false: not now, the caller retries later.
++bool idleForDisable(CUcontext ctx) {
++  if (idleWaiter().wait(ctx, kIdleWaitNs))
++    return true;
++  PLOG_DEBUG(kLogComponent,
++             "PC sampling: ctx=%p not idle within %lu ms; disable later", ctx,
++             (unsigned long)(kIdleWaitNs / 1'000'000));
++  return false;
++}
++
++} // namespace
++
+ bool PCSampling::start(CUcontext context, uint64_t gapNs, uint64_t windowNs) {
+   // Refuse before anything else (see contextIds); checked again under the
+   // lock below.
+@@ -719,8 +819,15 @@ bool PCSampling::start(CUcontext context, uint64_t gapNs, uint64_t windowNs) {
+       return false;
+   }
+   // CUPTI requires the GPU to be idle before starting PC sampling. Before
+-  // closing the gate, so that only this thread waits for it.
+-  proton::cuda::ctxSynchronize<false>();
++  // closing the gate, so that only this thread waits for it, and for a
++  // bounded time: work that waits for another process may not finish until
++  // this thread goes on. Then no window this time.
++  if (!idleWaiter().wait(context, kIdleWaitNs)) {
++    PLOG_DEBUG(kLogComponent,
++               "PC sampling: ctx=%p not idle within %lu ms; no window", context,
++               (unsigned long)(kIdleWaitNs / 1'000'000));
++    return false;
++  }
+   gate::Closed gate;
+   if (!gate.ok())
+     return false;
+@@ -832,6 +939,10 @@ void PCSampling::prepare(CUcontext context, uint32_t factor,
+     return; // the next launch retries
+   if (!agentCtlAllows(context, envSampling) || (captureFree && !captureFree()))
+     return; // revoked since the caller checked (as above), or capturing
++  // With the gate closed, so that no launch queues work between the idle
++  // wait and the disable in finalize().
++  if (contextInitialized.contain(contextId) && !idleForDisable(context))
++    return; // the next launch retries
+   if (rearm) {
+     contextRearmGen[contextId] = gen;
+     contextUnavailable.erase(contextId);
+@@ -876,6 +987,12 @@ bool PCSampling::applyAgentConfig(const std::function<void()> &commit) {
+     if (pushed)
+       agentCtlPopContext();
+   }
++  // With the gate closed, no launch can queue work between the idle wait and
++  // the disable. Committed but not done if one isn't idle: later polls apply
++  // it again (agent_ctl.h).
++  for (CUcontext ctx : enabled)
++    if (!idleForDisable(ctx))
++      return false;
+   // Then let go of PC sampling on them altogether.
+   for (CUcontext ctx : enabled) {
+     bool pushed = agentCtlPushContext(ctx);
+diff --git a/src/pc_sampling.h b/src/pc_sampling.h
+index 028f1fc..1120963 100644
+--- a/src/pc_sampling.h
++++ b/src/pc_sampling.h
+@@ -126,6 +126,12 @@ public:
+   // Thread-safe.
+   bool start(CUcontext context, uint64_t gapNs, uint64_t windowNs);
+ 
++  // Starts the thread start() waits on for a context to go idle. Called once
++  // PC sampling is set up (at initialization or on the agent's first grant),
++  // so that no thread is created inside a CUDA callback. Without it start()
++  // waits for idle on the launching thread, with no bound.
++  static void startIdleWaiter();
++
+   // If set, state changes (start, prepare, applyAgentConfig) happen only
+   // while it's true, checked with the gate closed: false during a stream
+   // capture, which they'd invalidate.
+diff --git a/test/mock_cuda.c b/test/mock_cuda.c
+index dfdb439..fb32f32 100644
+--- a/test/mock_cuda.c
++++ b/test/mock_cuda.c
+@@ -8,6 +8,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ 
+ // Mock implementation of cuDriverGetVersion
+ // Returns CUDA 12.8.1 (12081) to enable PC sampling in tests
+@@ -27,8 +28,18 @@ CUresult cuDriverGetVersion(int *driverVersion) {
+   return CUDA_SUCCESS;
+ }
+ 
+-// Mock cuCtxSynchronize — no-op in test (no real GPU work to wait for)
+-CUresult cuCtxSynchronize(void) { return CUDA_SUCCESS; }
++// Mock cuCtxSynchronize: returns at once (no GPU work to wait for), or,
++// with MOCK_CTX_SYNC_MS=<ms>, after that long, like a context whose GPU
++// work waits for another process.
++CUresult cuCtxSynchronize(void) {
++  const char *e = getenv("MOCK_CTX_SYNC_MS");
++  if (e) {
++    long ms = atol(e);
++    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
++    nanosleep(&ts, NULL);
++  }
++  return CUDA_SUCCESS;
++}
+ 
+ static __thread CUcontext mock_ctx_stack[8];
+ static __thread int mock_ctx_depth;
+diff --git a/test/test-pc-contexts.sh b/test/test-pc-contexts.sh
+index 159df8e..4f8d364 100755
+--- a/test/test-pc-contexts.sh
++++ b/test/test-pc-contexts.sh
+@@ -11,6 +11,13 @@
+ #      be stopped exactly once, and several contexts may sample at once.
+ #   3. Context 3's sampler owned by another process (MOCK_PC_UNKNOWN_CTX):
+ #      GetData returns CUPTI_ERROR_UNKNOWN; we must stop and never restart it.
++#   4. Every kernel is an NCCL kernel (after a 1-GPU control run): it waits for a peer process, so no
++#      window may open on its launch (a launch in a window waits for its
++#      kernel to finish).
++#   5. The context never goes idle (cuCtxSynchronize takes 10 min, like a
++#      GPU running a collective whose peer waits for this process): opening
++#      a window must give up after a bounded wait instead of hanging the
++#      launching thread, so the run ends on time with no window.
+ #
+ # In every case no context may be set up for PC sampling (cuptiPCSamplingEnable)
+ # inside its CONTEXT_CREATED callback, where the driver holds its context lock
+@@ -42,8 +49,10 @@ run() {
+   local checks=()
+   while [ "$1" != "--" ]; do checks+=("$1"); shift; done; shift
+   local line
+-  line="$("$TEST_BIN" "$LIB" --threads="$threads" --launch-rate=2000 \
+-            --duration=3 "$@" 2>&1 | grep 'pc_sampling summary' || true)"
++  # A hung launch never prints the summary.
++  line="$(timeout 30 "$TEST_BIN" "$LIB" --threads="$threads" \
++            --launch-rate=2000 --duration=3 "$@" 2>&1 |
++          grep 'pc_sampling summary' || true)"
+   if [ -z "$line" ]; then
+     echo "FAIL $name: no pc_sampling summary"; fail=1; return
+   fi
+@@ -71,5 +80,12 @@ run "8 threads, 8 ctx" 8 starts\>=5 enables_in_context_created=0 bad_starts=0 ba
+ MOCK_PC_UNKNOWN_CTX=3 \
+ run "ctx 3 unavailable" 8 enables_in_context_created=0 bad_starts=0 bad_stops=0 unknown_ctx_starts\<=1 getdata_unknown\<=8 \
+   -- --num-gpus=8
++run "1 thread, 1 ctx " 1 starts\>=5 bad_starts=0 bad_stops=0 \
++  -- --num-gpus=1
++run "nccl kernels    " 1 starts=0 bad_starts=0 bad_stops=0 \
++  -- --num-gpus=1 --symbol=ncclDevKernel_AllReduce_Sum_f32_RING_LL
++MOCK_CTX_SYNC_MS=600000 \
++run "context busy    " 1 starts=0 bad_starts=0 bad_stops=0 \
++  -- --num-gpus=1
+ 
+ [ "$fail" = 0 ] && echo "PASS" || { echo "FAILED"; exit 1; }
+diff --git a/test/test_cupti_prof.c b/test/test_cupti_prof.c
+index 532a8cf..5ab3da4 100644
+--- a/test/test_cupti_prof.c
++++ b/test/test_cupti_prof.c
+@@ -32,6 +32,7 @@ typedef struct {
+   uint64_t duration;        // Run for N seconds (default: 5)
+   bool stress;              // Stress mode: no sleeps, fire as fast as possible
+   int sync_us;              // Per-iteration stream sync blocking time (0 = off)
++  const char *symbol;       // Kernel launch callbacks' symbolName (NULL = none)
+ } TestConfig;
+ 
+ void print_usage(const char *prog) {
+@@ -72,6 +73,8 @@ void print_usage(const char *prog) {
+       "  --sync-us=N           After each launch iteration, block N us in a\n");
+   fprintf(stderr, "                        stream sync (alternating "
+                   "runtime/driver; default: 0)\n");
++  fprintf(stderr, "  --symbol=NAME         Symbol name kernel launch callbacks "
++                  "report (default: none)\n");
+   fprintf(stderr, "  --help, -h            Show this help message\n");
+   fprintf(stderr, "\nExamples:\n");
+   fprintf(stderr, "  # Simple test (backward compatible)\n");
+@@ -157,6 +160,8 @@ TestConfig parse_args(int argc, char **argv, const char **lib_path) {
+       config.stress = true;
+     } else if (strncmp(argv[i], "--sync-us=", 10) == 0) {
+       config.sync_us = atoi(argv[i] + 10);
++    } else if (strncmp(argv[i], "--symbol=", 9) == 0) {
++      config.symbol = argv[i] + 9;
+     } else {
+       fprintf(stderr, "Unknown option: %s\n", argv[i]);
+       print_usage(argv[0]);
+@@ -433,6 +438,10 @@ static __thread bool tls_should_generate_activities;
+ // the kernel activity's deviceId.
+ static int g_num_gpus = 1;
+ 
++// Symbol name of every kernel launch (--symbol), as CUPTI reports it in
++// launch callbacks.
++static const char *g_symbol = NULL;
++
+ static CUcontext mock_context_for(uint32_t correlationId) {
+   return (CUcontext)(uintptr_t)(1 + correlationId % (uint32_t)g_num_gpus);
+ }
+@@ -458,6 +467,7 @@ NOINLINE CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX,
+   (void)extra;
+ 
+   // DRIVER ENTER callback
++  tls_cbdata.symbolName = g_symbol;
+   tls_cbdata.callbackSite = CUPTI_API_ENTER;
+   tls_cbdata.correlationId = tls_correlation_id;
+   fire_cupti_callback(CUPTI_CB_DOMAIN_DRIVER_API,
+@@ -508,6 +518,7 @@ NOINLINE cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim,
+   (void)stream;
+ 
+   // RUNTIME ENTER callback
++  tls_cbdata.symbolName = g_symbol;
+   tls_cbdata.callbackSite = CUPTI_API_ENTER;
+   tls_cbdata.correlationId = tls_correlation_id;
+   fire_cupti_callback(CUPTI_CB_DOMAIN_RUNTIME_API,
+@@ -1053,6 +1064,7 @@ int main(int argc, char **argv) {
+ 
+   g_num_gpus = config.num_gpus > 0 ? config.num_gpus : 1;
+   g_sync_us = config.sync_us;
++  g_symbol = config.symbol;
+   fprintf(stderr, "[Process %d] Loading library: %s\n", proc_id, lib_path);
+   fprintf(stderr, "[Process %d] Configuration:\n", proc_id);
+   fprintf(stderr, "  Processes: %d\n", config.num_procs);
+-- 
+2.53.0
+

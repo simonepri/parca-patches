@@ -22,11 +22,13 @@ the gate turns on are not counted, so PC sampling may change state only
 a second after arming. Module tracking still starts at init, since
 PC sampling needs metadata for modules loaded before the grant.
 ---
- README.md         |   5 ++-
- src/agent_ctl.cpp |   6 ++-
- src/agent_ctl.h   |   8 +++-
- src/cupti.cpp     | 101 ++++++++++++++++++++++++++++++++++++++--------
- 4 files changed, 99 insertions(+), 21 deletions(-)
+ README.md                      |   5 +-
+ src/agent_ctl.cpp              |   6 +-
+ src/agent_ctl.h                |  12 ++--
+ src/cupti.cpp                  | 101 +++++++++++++++++++++++++++------
+ test/agentctl/agentctl_test.go |  41 +++++++++++++
+ test/mock_cupti.c              |  16 +++++-
+ 6 files changed, 156 insertions(+), 25 deletions(-)
 
 diff --git a/README.md b/README.md
 index 1f06574..0a42a23 100644
@@ -79,28 +81,32 @@ index f801acb..889da7f 100644
    sigset_t all, old;
    sigfillset(&all);
 diff --git a/src/agent_ctl.h b/src/agent_ctl.h
-index cc01b0c..7d83c45 100644
+index da6acc6..7ad59b9 100644
 --- a/src/agent_ctl.h
 +++ b/src/agent_ctl.h
-@@ -28,10 +28,14 @@ bool agentCtlReady();
- // until it's done. Called from agentCtlPoll.
+@@ -28,12 +28,16 @@ bool agentCtlReady();
+ // until it's done. Called from agentCtlPoll, on the release thread.
  using AgentApplyFn = bool (*)(const std::function<void()> &commit);
  
 +// Called on the release thread every tick, outside any CUDA call: for work
 +// that must not run inside one (such as loading a library).
 +using AgentTickFn = void (*)();
 +
- // Sets the apply function and starts the release thread: every 100 ms it does
- // what a CUDA callback would, so a change (above all, giving up a GPU) takes
--// effect even while the application makes no CUDA calls.
+ // Sets the apply function and starts the release thread: every 100 ms it picks
+ // up and applies the agent's configuration, so a change (above all, giving up
+-// a GPU) takes effect even while the application makes no CUDA calls. Only
+-// this thread applies changes: applying one may wait for the GPU (disabling
+-// PC sampling), which an application thread must not do.
 -void agentCtlStart(AgentApplyFn apply);
-+// effect even while the application makes no CUDA calls, then calls tick.
++// a GPU) takes effect even while the application makes no CUDA calls, then
++// calls tick. Only this thread applies changes: applying one may wait for the
++// GPU (disabling PC sampling), which an application thread must not do.
 +void agentCtlStart(AgentApplyFn apply, AgentTickFn tick);
  
  // Stops the release thread. Call before tearing down.
  void agentCtlShutdown();
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index c75b245..ec4266f 100644
+index 15400d8..c1ec46b 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -897,7 +897,6 @@ public:
@@ -163,8 +169,8 @@ index c75b245..ec4266f 100644
 +  // What PC sampling costs every process that may sample, set up only once
 +  // one will: libnvperf_host (~110 MB) and the gate on every driver API call.
 +  // At startup when the environment asks for PC sampling, else when the
-+  // agent first grants a device (requested on whichever thread applies the
-+  // configuration, done on the release thread: no dlopen inside a CUDA
++  // agent first grants a device (requested when the release thread applies
++  // that configuration, done on its next tick: no dlopen inside a CUDA
 +  // call). Never undone.
 +  std::atomic<bool> pcArmRequested{false};
 +  std::atomic<bool> pcArmed{false};
@@ -281,3 +287,109 @@ index c75b245..ec4266f 100644
            CUcontext ctx = cbdata->context;
            if (ctx && profiler.pcSampling.isSampling(ctx)) {
              const AgentConfig cfg = agentCtlConfig();
+diff --git a/test/agentctl/agentctl_test.go b/test/agentctl/agentctl_test.go
+index 164bdcb..83f20a6 100644
+--- a/test/agentctl/agentctl_test.go
++++ b/test/agentctl/agentctl_test.go
+@@ -273,6 +273,17 @@ func (p *proc) enabled(slot int) bool {
+ 	return binary.LittleEndian.Uint32(b[i:]) != 0
+ }
+ 
++// driverDomain reports whether the driver API callback domain is enabled as a
++// whole: every driver call then passes through the PC sampling gate.
++func (p *proc) driverDomain() bool {
++	b, err := os.ReadFile(p.mockState)
++	i := (2*65 + 3 + 65 + 65) * 4
++	if err != nil || len(b) < i+4 {
++		p.t.Fatalf("mock state: %v (%d bytes)", err, len(b))
++	}
++	return binary.LittleEndian.Uint32(b[i:]) != 0
++}
++
+ // getContextIDs reports how many times the process called cuptiGetContextId.
+ func (p *proc) getContextIDs() uint32 {
+ 	b, err := os.ReadFile(p.mockState)
+@@ -430,6 +441,36 @@ func TestEnableOnGrant(t *testing.T) {
+ 	}
+ }
+ 
++// Under the agent, a process pays for PC sampling (libnvperf_host, the gate on
++// every driver call) only once the agent first grants it a device.
++func TestArmOnFirstGrant(t *testing.T) {
++	p := start(t, nil, "--num-gpus=2", "--threads=2", "--launch-rate=2000")
++	p.devices(2)
++	p.grant(config{Devices: 0}, 2)
++	time.Sleep(500 * time.Millisecond)
++	if p.driverDomain() {
++		t.Fatal("driver API domain enabled with no device granted")
++	}
++	p.grant(config{Devices: 2, WindowMs: 5}, 2)
++	p.eventually("driver API domain enabled", func() error {
++		if !p.driverDomain() {
++			return fmt.Errorf("not enabled")
++		}
++		return nil
++	})
++	p.eventually("slot 1 enabled", func() error {
++		if !p.enabled(1) || p.enabled(0) {
++			return fmt.Errorf("enabled %v %v", p.enabled(0), p.enabled(1))
++		}
++		return nil
++	})
++	// Armed for good: revoking keeps the gate on.
++	p.grant(config{Devices: 0}, 2)
++	if !p.driverDomain() {
++		t.Error("driver API domain disabled after a revoke")
++	}
++}
++
+ // Under the agent the window and the gap set the duty cycle, not the dice.
+ func TestDutyCycle(t *testing.T) {
+ 	// No env sampling: the dice would open ~nothing.
+diff --git a/test/mock_cupti.c b/test/mock_cupti.c
+index 7cb5fd0..fb9685b 100644
+--- a/test/mock_cupti.c
++++ b/test/mock_cupti.c
+@@ -66,6 +66,8 @@ static size_t __enabled_cb_count = 0;
+ // Domains enabled as a whole (cuptiEnableDomain), by domain number.
+ static int __enabled_domains[CUPTI_CB_DOMAIN_SIZE];
+ 
++static void __pc_state_driver_domain(uint32_t on);
++
+ CUptiResult cuptiEnableDomain(uint32_t enable,
+                               CUpti_SubscriberHandle subscriber,
+                               CUpti_CallbackDomain domain) {
+@@ -75,6 +77,8 @@ CUptiResult cuptiEnableDomain(uint32_t enable,
+   if (domain >= CUPTI_CB_DOMAIN_SIZE)
+     return CUPTI_ERROR_INVALID_PARAMETER;
+   __enabled_domains[domain] = enable != 0;
++  if (domain == CUPTI_CB_DOMAIN_DRIVER_API)
++    __pc_state_driver_domain(enable != 0);
+   return CUPTI_SUCCESS;
+ }
+ 
+@@ -312,11 +316,19 @@ static int __pc_enables_in_context_created;
+ // (0..MOCK_MAX_CTX), uint32 [2i] = sampling now, [2i+1] = starts so far;
+ // then bad starts, bad stops, and cuptiGetContextId calls; then, per context
+ // index, whether PC sampling is enabled; then, per context index, the
+-// hardware buffer size set, MB (0 = not set since enabled).
++// hardware buffer size set, MB (0 = not set since enabled); then whether the
++// driver API domain is enabled as a whole (the PC sampling gate's callbacks).
+ static uint32_t *__pc_state_file;
+ #define MOCK_PC_ENABLED_WORD (2 * (MOCK_MAX_CTX + 1) + 3)
+ #define MOCK_PC_HWBUF_WORD (MOCK_PC_ENABLED_WORD + MOCK_MAX_CTX + 1)
+-#define MOCK_PC_STATE_WORDS (MOCK_PC_HWBUF_WORD + MOCK_MAX_CTX + 1)
++#define MOCK_PC_DRIVER_DOMAIN_WORD (MOCK_PC_HWBUF_WORD + MOCK_MAX_CTX + 1)
++#define MOCK_PC_STATE_WORDS (MOCK_PC_DRIVER_DOMAIN_WORD + 1)
++
++static void __pc_state_driver_domain(uint32_t on) {
++  if (__pc_state_file)
++    __atomic_store_n(&__pc_state_file[MOCK_PC_DRIVER_DOMAIN_WORD], on,
++                     __ATOMIC_RELEASE);
++}
+ 
+ static void __pc_state_enabled(CUcontext ctx, uint32_t on);
+ 
+-- 
+2.53.0
+

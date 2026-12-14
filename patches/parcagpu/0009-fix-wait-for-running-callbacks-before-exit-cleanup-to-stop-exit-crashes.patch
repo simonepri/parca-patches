@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:47:48 +0000
+Subject: [PATCH] fix: wait for running callbacks before exit cleanup tears
+ down
+
+cleanup() runs from atexit while other threads may still be inside a
+parcagpu callback: applying an agent configuration change (which finalizes
+PC sampling on a context), or held at the gate while another thread does.
+cleanup() disables the callbacks and returns without waiting for those,
+and the static destructors that run right after it free the PC sampling
+maps and the gate's condition variable under them. With PC sampling and
+agent control on, about 1 in 140 processes that exit while other threads
+launch kernels die with SIGSEGV or "free(): invalid pointer" in
+ConfigureData's destructor.
+
+Count callbacks that are running. Once cleanup starts, new callbacks keep
+the gate balanced and return, and cleanup waits (up to 5 s) for the
+running ones to return after disabling the callbacks and before flushing
+activity and letting static destructors run. A callback on the thread
+running cleanup() is not waited for.
+---
+ CMakeLists.txt             | 21 ++++++++
+ src/cupti.cpp              | 51 +++++++++++++++++++-
+ test/mock_cupti.c          | 21 ++++++++
+ test/test_exit_callbacks.c | 98 ++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 189 insertions(+), 2 deletions(-)
+ create mode 100644 test/test_exit_callbacks.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index db5eb79..fc7d00e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -239,6 +239,25 @@ if(BUILD_TESTS)
+         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+     )
+ 
++    # Exits while a callback is running (exit-callbacks test).
++    add_executable(test_exit_callbacks
++        test/test_exit_callbacks.c
++    )
++    target_include_directories(test_exit_callbacks PRIVATE
++        ${CUDA_INCLUDE_DIR}
++    )
++    target_link_libraries(test_exit_callbacks
++        dl
++        pthread
++        -Wl,--no-as-needed
++        cuda_mock
++        cupti_mock
++        -Wl,--as-needed
++    )
++    set_target_properties(test_exit_callbacks PROPERTIES
++        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
++    )
++
+     # Create libcuda.so.1 symlink for test (Proton expects libcuda.so.1)
+     add_custom_command(TARGET cuda_mock POST_BUILD
+         COMMAND ${CMAKE_COMMAND} -E create_symlink
+@@ -462,6 +481,8 @@ if(BUILD_TESTS)
+         COMMAND ${PARCAGPU_TEST_BIN}/test_fork_exit ${PARCAGPU_TEST_LIB})
+     parcagpu_test(cubin-reload LABELS mock
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-cubin-reload.sh)
++    parcagpu_test(exit-callbacks LABELS mock TIMEOUT 30
++        COMMAND ${PARCAGPU_TEST_BIN}/test_exit_callbacks ${PARCAGPU_TEST_LIB})
+     find_program(GO_EXECUTABLE go)
+     if(GO_EXECUTABLE)
+         add_test(NAME agent-ctl COMMAND ${GO_EXECUTABLE} test -count=1 ./...
+diff --git a/src/cupti.cpp b/src/cupti.cpp
+index 1146e5c..98da61c 100644
+--- a/src/cupti.cpp
++++ b/src/cupti.cpp
+@@ -244,6 +244,17 @@ static PCRateController g_pcController;
+ static std::atomic<int> g_streamCaptures{0};
+ static std::atomic<int> g_pcTransitions{0};
+ 
++// Callbacks (CUPTI and driver) running in parcagpu code, in all threads and
++// in this one, and whether exit cleanup has begun. cleanup() runs from atexit
++// while other threads may still be inside a callback, applying an agent change
++// or held at the gate; static destructors free the state they use right after
++// it.
++static std::atomic<int> g_callbacksInFlight{0};
++thread_local int t_callbacksInFlight = 0;
++static std::atomic<bool> g_shuttingDown{false};
++// How long cleanup() waits for those callbacks to return.
++static constexpr uint64_t kCleanupWaitNs = 5'000'000'000ULL;
++
+ // How long a BeginCapture waits for a state change (a window opening's
+ // synchronize waits for the GPU); then it goes ahead.
+ static constexpr uint64_t kCaptureWaitNs = 1'000'000'000ULL;
+@@ -318,6 +329,23 @@ static uint64_t nowNs() {
+   return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+ }
+ 
++// Waits, at most kCleanupWaitNs, until no other thread is inside a callback.
++static void waitForCallbacks() {
++  const uint64_t start = nowNs();
++  int others;
++  while ((others = g_callbacksInFlight.load(std::memory_order_acquire) -
++                   t_callbacksInFlight) > 0) {
++    if (nowNs() - start >= kCleanupWaitNs) {
++      PLOG_WARN(0, kLogComponent,
++                "cleanup: %d callbacks still running after %llu ms", others,
++                (unsigned long long)(kCleanupWaitNs / 1'000'000ULL));
++      return;
++    }
++    struct timespec ts = {0, 1'000'000};
++    nanosleep(&ts, nullptr);
++  }
++}
++
+ // Callback work that only needs to happen now and then: re-emitting metadata
+ // (stall reasons, cubins, GPU config, devices) to a consumer that attached,
+ // or as a periodic refresh; logging a kernel_stats state change; replaying
+@@ -1082,6 +1110,8 @@ public:
+     if (getpid() != initPid)
+       return;
+ 
++    // From here on, callbacks only keep the gate balanced and return.
++    g_shuttingDown.store(true, std::memory_order_release);
+     PLOG_DEBUG(kLogComponent, "Cleanup started");
+ 
+     parcagpu::agentCtlShutdown();
+@@ -1121,6 +1151,11 @@ public:
+             CUPTI_CBID_RESOURCE_CONTEXT_CREATED);
+       }
+     }
++    // Wait for callbacks that were already running to return before
++    // flushing (CUPTI's worker may need the driver lock one of them holds)
++    // and before static destructors free what they use.
++    waitForCallbacks();
++
+     // Flush this thread's pending NVTX batch; other live threads drain
+     // via the pthread_key destructor on their own exit.
+     parcagpu::nvtx::flushCurrentThread();
+@@ -1593,6 +1628,16 @@ private:
+ 
+   static void callbackHandler(void *userdata, CUpti_CallbackDomain domain,
+                               CUpti_CallbackId cbid, const void *cbdata_void) {
++    struct InFlight {
++      InFlight() {
++        t_callbacksInFlight++;
++        g_callbacksInFlight.fetch_add(1, std::memory_order_acq_rel);
++      }
++      ~InFlight() {
++        g_callbacksInFlight.fetch_sub(1, std::memory_order_acq_rel);
++        t_callbacksInFlight--;
++      }
++    } inFlight;
+     // libcupti invokes us from contexts whose callers weren't built with
+     // C++ EH support, so any uncaught throw aborts the process. Treat the
+     // whole body as untrusted and swallow exceptions at the boundary.
+@@ -1618,8 +1663,10 @@ private:
+       }
+     }
+     // A driver call parcagpu made itself, from this handler or the release
+-    // thread: nothing more to do, and the caller may hold our locks.
+-    if (InternalScope::active())
++    // thread: nothing more to do, and the caller may hold our locks. Or exit
++    // cleanup has begun.
++    if (InternalScope::active() ||
++        g_shuttingDown.load(std::memory_order_acquire))
+       return;
+     InternalScope internal;
+     try {
+diff --git a/test/mock_cupti.c b/test/mock_cupti.c
+index 9d63273..6610f93 100644
+--- a/test/mock_cupti.c
++++ b/test/mock_cupti.c
+@@ -7,6 +7,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ // Define callback function types if not already defined by CUPTI headers
+@@ -139,6 +140,13 @@ CUptiResult cuptiActivityEnable(CUpti_ActivityKind kind) {
+   return CUPTI_SUCCESS;
+ }
+ 
++// MOCK_CUBIN_CRC_DELAY_MS=<ms>: cuptiGetCubinCrc takes that long, so the
++// module load callback that calls it is still running while another thread
++// goes on. __mock_cubin_crc_running counts the calls in progress, and
++// __mock_flushes_during_crc the activity flushes made meanwhile.
++int __mock_cubin_crc_running;
++int __mock_flushes_during_crc;
++
+ CUptiResult cuptiActivityFlushAll(uint32_t flag) {
+   fprintf(stderr, "[MOCK_CUPTI] cuptiActivityFlushAll(flag=%u)\n", flag);
+   // CUPTI waits for its worker thread to do the flush. In a fork() child of
+@@ -150,6 +158,11 @@ CUptiResult cuptiActivityFlushAll(uint32_t flag) {
+     for (;;)
+       pause();
+   }
++  if (__atomic_load_n(&__mock_cubin_crc_running, __ATOMIC_ACQUIRE)) {
++    fprintf(stderr, "[MOCK_CUPTI] cuptiActivityFlushAll while a callback is "
++                    "in cuptiGetCubinCrc\n");
++    __atomic_fetch_add(&__mock_flushes_during_crc, 1, __ATOMIC_RELEASE);
++  }
+   // Don't actually call any callbacks during flush to avoid issues during
+   // cleanup
+   (void)flag;
+@@ -644,6 +657,14 @@ CUptiResult cuptiPCSamplingGetData(CUpti_PCSamplingGetDataParams *params) {
+ }
+ 
+ CUptiResult cuptiGetCubinCrc(CUpti_GetCubinCrcParams *params) {
++  const char *delay = getenv("MOCK_CUBIN_CRC_DELAY_MS");
++  if (delay) {
++    long ms = atol(delay);
++    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
++    __atomic_fetch_add(&__mock_cubin_crc_running, 1, __ATOMIC_ACQ_REL);
++    nanosleep(&ts, NULL);
++    __atomic_fetch_sub(&__mock_cubin_crc_running, 1, __ATOMIC_ACQ_REL);
++  }
+   params->cubinCrc = __compute_crc(params->cubin, params->cubinSize);
+   return CUPTI_SUCCESS;
+ }
+diff --git a/test/test_exit_callbacks.c b/test/test_exit_callbacks.c
+new file mode 100644
+index 0000000..da49a5c
+--- /dev/null
++++ b/test/test_exit_callbacks.c
+@@ -0,0 +1,98 @@
++// test_exit_callbacks.c: the process exits while another thread is inside a
++// parcagpu callback (a module load whose cuptiGetCubinCrc mock CUPTI makes
++// take a second). Exit cleanup must wait for that callback to return before
++// it flushes CUPTI activity. Run by `make test-exit-callbacks`.
++#include <cupti.h>
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++static CUpti_CallbackFunc g_callback;
++static void *g_userdata;
++static int *g_crcRunning, *g_flushesDuringCrc;
++
++// A module load, as the driver reports it to CUPTI subscribers.
++static void *loadModule(void *arg) {
++  (void)arg;
++  static const char cubin[] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
++  CUpti_ModuleResourceData mod;
++  memset(&mod, 0, sizeof(mod));
++  mod.pCubin = cubin;
++  mod.cubinSize = sizeof(cubin);
++  CUpti_ResourceData res;
++  memset(&res, 0, sizeof(res));
++  res.context = (CUcontext)(uintptr_t)1;
++  res.resourceDescriptor = &mod;
++  g_callback(g_userdata, CUPTI_CB_DOMAIN_RESOURCE,
++             CUPTI_CBID_RESOURCE_MODULE_LOADED, &res);
++  return NULL;
++}
++
++// Registered before parcagpu's own atexit handler, so it runs after it.
++static void checkAfterCleanup(void) {
++  int flushes = __atomic_load_n(g_flushesDuringCrc, __ATOMIC_ACQUIRE);
++  if (flushes) {
++    fprintf(stderr,
++            "FAIL: exit cleanup flushed CUPTI activity while a callback "
++            "was still running\n");
++    _exit(1);
++  }
++  fprintf(stderr, "PASS: exit cleanup waited for the running callback\n");
++  _exit(0); // static destructors aren't under test
++}
++
++int main(int argc, char **argv) {
++  if (argc != 2) {
++    fprintf(stderr, "usage: %s <libparcagpucupti.so>\n", argv[0]);
++    return 2;
++  }
++  setenv("PARCAGPU_PC_SAMPLING_RATE", "1000", 1); // handle module loads
++  setenv("MOCK_CUBIN_CRC_DELAY_MS", "1000", 1);
++
++  void *lib = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);
++  if (!lib) {
++    fprintf(stderr, "FAIL: dlopen: %s\n", dlerror());
++    return 1;
++  }
++  int (*initFunc)(void) = (int (*)(void))dlsym(lib, "InitializeInjection");
++  if (!initFunc) {
++    fprintf(stderr, "FAIL: no InitializeInjection\n");
++    return 1;
++  }
++  g_crcRunning = (int *)dlsym(RTLD_DEFAULT, "__mock_cubin_crc_running");
++  g_flushesDuringCrc = (int *)dlsym(RTLD_DEFAULT, "__mock_flushes_during_crc");
++  if (!g_crcRunning || !g_flushesDuringCrc) {
++    fprintf(stderr, "FAIL: mock CUPTI has no cubin CRC counters\n");
++    return 1;
++  }
++  atexit(checkAfterCleanup);
++  if (initFunc() != 1) {
++    fprintf(stderr, "FAIL: InitializeInjection did not succeed\n");
++    return 1;
++  }
++  g_callback = *(CUpti_CallbackFunc *)dlsym(RTLD_DEFAULT,
++                                            "__cupti_runtime_api_callback");
++  g_userdata = *(void **)dlsym(RTLD_DEFAULT, "__cupti_runtime_api_userdata");
++  if (!g_callback) {
++    fprintf(stderr, "FAIL: parcagpu did not subscribe to callbacks\n");
++    return 1;
++  }
++
++  pthread_t thread;
++  pthread_create(&thread, NULL, loadModule, NULL);
++  // Exit once the module load callback is inside cuptiGetCubinCrc.
++  for (int i = 0; !__atomic_load_n(g_crcRunning, __ATOMIC_ACQUIRE); i++) {
++    if (i == 5000) {
++      fprintf(stderr, "FAIL: the module load never reached cuptiGetCubinCrc\n");
++      _exit(1);
++    }
++    struct timespec ts = {0, 1000000};
++    nanosleep(&ts, NULL);
++  }
++  exit(0);
++}
+-- 
+2.53.0
+

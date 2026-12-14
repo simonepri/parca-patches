@@ -1,18 +1,16 @@
-From 86a811e4fc38c99a83602e06f662307586080f99 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Sat, 12 Dec 2026 09:02:28 +0000
-Subject: [PATCH] fix: drop stale cuda graph kernel records to stop inflating
- graph kernel time
+Date: Mon, 14 Dec 2026 00:05:30 +0000
+Subject: [PATCH] fix: drop stale CUDA graph kernel records
 
 CUPTI times a graph's kernel nodes in slots that keep the first start
 and the latest end until it collects them at the graph's next launch
 made with kernel activity on, and launches made with it off still move
 the end. With kernel activity in windows, the records of a graph launch
 made in a window therefore end at the end of the graph's last launch
-between windows: a 0.2 ms kernel came out at 185 to 554 ms, and the
-kernel_executed records of a process replaying 256 graphs summed to 145
-times the true time of those kernels. Parca's gpu_kernel_time showed
-more GPU time than wall time for CUDA graph workloads.
+between windows: a 0.2 ms kernel came out at 185 to 556 ms, and the
+kernel_executed records of a process replaying 256 graphs round-robin
+summed to 218 times the true time of those kernels.
 
 Track the last recorded launch of each graph exec. A launch of the exec
 with kernel activity off makes it stale, and its records are dropped
@@ -24,11 +22,6 @@ it over. Such a forced launch is never sampled, so forced recordings
 never chain: there is at most one per sampled graph launch, however
 many graphs a process runs. kernel_stats scale kernel and graph
 launches apart, counting only graph launches whose records are kept.
-test_graph_launches simulates CUPTI's graph timing under windows and
-checks that kept records are exact, that kernel_stats estimates are
-within 10% for eager, one-graph, many-graph, training-step and
-compile-like runs, and that keeping sampled records adds at most a
-quarter to the share of launches kernel activity records.
 ---
  CMakeLists.txt               |  18 ++
  README.md                    |   3 +-
@@ -46,7 +39,7 @@ quarter to the share of launches kernel activity records.
  create mode 100644 test/test_graph_launches.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 85f4758..355f7bd 100644
+index 88e9db0..1779027 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -125,6 +125,7 @@ add_library(parcagpucupti SHARED
@@ -57,7 +50,7 @@ index 85f4758..355f7bd 100644
      src/kernel_activity.cpp
      src/kernel_stats.cpp
      src/log.cpp
-@@ -331,6 +332,21 @@ if(BUILD_TESTS)
+@@ -423,6 +424,21 @@ if(BUILD_TESTS)
          RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
      )
  
@@ -79,7 +72,7 @@ index 85f4758..355f7bd 100644
      # ---- CTest registration ------------------------------------------------
      #
      # Labels select what runs where:
-@@ -388,6 +404,8 @@ if(BUILD_TESTS)
+@@ -486,6 +502,8 @@ if(BUILD_TESTS)
          COMMAND setarch -R ${PARCAGPU_TEST_BIN}/test_gate)
      parcagpu_test(kernel-activity LABELS unit
          COMMAND setarch -R ${PARCAGPU_TEST_BIN}/test_kernel_activity)
@@ -89,10 +82,10 @@ index 85f4758..355f7bd 100644
      # mock
      parcagpu_test(cupti-prof LABELS mock
 diff --git a/README.md b/README.md
-index a8d6a5d..32186b0 100644
+index c4182a6..a72ff1f 100644
 --- a/README.md
 +++ b/README.md
-@@ -73,7 +73,7 @@ variable or an invalid value is logged as a warning (see [Logging](#logging)).
+@@ -74,7 +74,7 @@ variable or an invalid value is logged as a warning (see [Logging](#logging)).
  |---|---|---|
  | `PARCAGPU_RATE_LIMIT` | 100 / GPUs | Kernel launches per second per thread that reach the probes (token bucket). Split across the machine's GPUs (`/proc/driver/nvidia/gpus`, not only those the process sees), so with a launching thread per GPU the machine sends about 100/s: 12.5 per thread on 8 GPUs. |
  | `PARCAGPU_GRAPH_RATE_LIMIT` | 20 / GPUs | The same for graph launches (`cuGraphLaunch`, `cudaGraphLaunch`), from a separate bucket, so graph replays can't flood the probes and eager bursts can't starve graphs. |
@@ -101,7 +94,7 @@ index a8d6a5d..32186b0 100644
  | `PARCAGPU_KERNEL_ACTIVITY_GAP_MS` | 90 | The gap between kernel activity windows. 0 keeps kernel activity on for every launch, with exact `kernel_stats`. |
  | `PARCAGPU_PC_SAMPLING_RATE` | unset | Set to enable PC sampling: target samples per second, reached by adjusting each window's dice-roll probability. 0 enables it at a fixed probability. Needs access to the GPU performance counters: CAP_SYS_ADMIN, or the driver loaded with `NVreg_RestrictProfilingToAdminUsers=0`; without it parcagpu keeps PC sampling off. |
  | `PARCAGPU_SAMPLING_FACTOR` | 20 | PC sampling period, 2^factor cycles per SM, 5-31. Applied instead of CUPTI's per-GPU default (10 on a GB10). |
-@@ -293,6 +293,7 @@ src/
+@@ -294,6 +294,7 @@ src/
    pc_gate.cpp         PC sampling gate
    agent_ctl.cpp       Control from parca-agent; schema in parcagpu_ctl.h
    procctl.h           Vendored procctl (process side)
@@ -110,7 +103,7 @@ index a8d6a5d..32186b0 100644
    kernel_stats.cpp    kernel_stats probe
    device_info.cpp     device_info probe
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index 949f18d..0982d05 100644
+index 0b7ad07..d96ed4c 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -29,6 +29,7 @@
@@ -164,7 +157,7 @@ index 949f18d..0982d05 100644
  
  // Kernel activity windows (kernel_activity.h): on for the window, off for the
  // gap. PARCAGPU_KERNEL_ACTIVITY_GAP_MS=0, or the agent's
-@@ -1523,6 +1553,7 @@ private:
+@@ -1538,6 +1568,7 @@ private:
      CUpti_Activity *record = nullptr;
      int recordCount = 0;
      int filteredCount = 0;
@@ -172,7 +165,7 @@ index 949f18d..0982d05 100644
  
      // Batch probe: collect pointers to activity records and pass them to
      // BPF/USDT every ACTIVITY_BATCH_SIZE records. Stack-allocated array
-@@ -1557,6 +1588,13 @@ private:
+@@ -1572,6 +1603,13 @@ private:
        case CUPTI_ACTIVITY_KIND_KERNEL: {
          auto *k = reinterpret_cast<CUpti_ActivityKernel5 *>(record);
  
@@ -186,7 +179,7 @@ index 949f18d..0982d05 100644
          // Count every execution, sampled or not, before the filter below
          // drops the launches the rate limiter skipped.
          kernel_stats::record(k);
-@@ -1631,9 +1669,13 @@ private:
+@@ -1646,9 +1684,13 @@ private:
      kernel_stats::maybeEmit(/*force=*/false);
  
      PLOG_TRACE(kLogComponent,
@@ -202,7 +195,7 @@ index 949f18d..0982d05 100644
  
      // Reset to 0 rather than decrement - one API callback can produce N
      // activities so decrementing by recordCount can cause underflow
-@@ -1847,11 +1889,24 @@ private:
+@@ -1862,11 +1904,24 @@ private:
            // runtime one has the runtime call's correlation ID).
            if (!isBlocking) {
              auto &activity = kernel_activity::global();
@@ -228,7 +221,7 @@ index 949f18d..0982d05 100644
              if (domain == CUPTI_CB_DOMAIN_RUNTIME_API ||
                  correlationId != runtimeEnterCorrelationId)
                launchEnterEpoch = activity.epoch();
-@@ -1960,6 +2015,27 @@ private:
+@@ -1972,6 +2027,27 @@ private:
            return;
          }
  
@@ -256,7 +249,7 @@ index 949f18d..0982d05 100644
          // Skip correlation/rate-limiter work when no profiler is attached.
          if (!PARCAGPU_CUDA_CORRELATION_ENABLED())
            return;
-@@ -2026,6 +2102,8 @@ private:
+@@ -2038,6 +2114,8 @@ private:
          // launch's context is PC sampling, whichever thread opened the window:
          // every kernel needs its correlation callback to match PC samples to
          // CPU stacks on the agent side.
@@ -265,7 +258,7 @@ index 949f18d..0982d05 100644
          if (!pcSampling) {
            applyRateLimits();
            TokenBucket &limiter =
-@@ -2048,6 +2126,7 @@ private:
+@@ -2061,6 +2139,7 @@ private:
          // activity off) has none to match.
          if (recorded && isGraphLaunch) {
            g_graphCorrelationMap.insert(correlationId);
