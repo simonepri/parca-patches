@@ -54,7 +54,7 @@ reconfiguration waits for a later launch.
  6 files changed, 191 insertions(+), 7 deletions(-)
 
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index 2fc0274..1146e5c 100644
+index cf759f7..52111d7 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -257,6 +257,15 @@ public:
@@ -362,36 +362,36 @@ index 159df8e..4f8d364 100755
  
  [ "$fail" = 0 ] && echo "PASS" || { echo "FAILED"; exit 1; }
 diff --git a/test/test_cupti_prof.c b/test/test_cupti_prof.c
-index 532a8cf..5ab3da4 100644
+index 24b3d8b..0055a41 100644
 --- a/test/test_cupti_prof.c
 +++ b/test/test_cupti_prof.c
-@@ -32,6 +32,7 @@ typedef struct {
-   uint64_t duration;        // Run for N seconds (default: 5)
+@@ -33,6 +33,7 @@ typedef struct {
    bool stress;              // Stress mode: no sleeps, fire as fast as possible
    int sync_us;              // Per-iteration stream sync blocking time (0 = off)
+   bool no_activities;       // No kernel records for any launch
 +  const char *symbol;       // Kernel launch callbacks' symbolName (NULL = none)
  } TestConfig;
  
  void print_usage(const char *prog) {
-@@ -72,6 +73,8 @@ void print_usage(const char *prog) {
-       "  --sync-us=N           After each launch iteration, block N us in a\n");
-   fprintf(stderr, "                        stream sync (alternating "
-                   "runtime/driver; default: 0)\n");
+@@ -76,6 +77,8 @@ void print_usage(const char *prog) {
+   fprintf(stderr, "  --no-activities       Generate no kernel records, as "
+                   "CUPTI with kernel\n"
+                   "                        activity off\n");
 +  fprintf(stderr, "  --symbol=NAME         Symbol name kernel launch callbacks "
 +                  "report (default: none)\n");
    fprintf(stderr, "  --help, -h            Show this help message\n");
    fprintf(stderr, "\nExamples:\n");
    fprintf(stderr, "  # Simple test (backward compatible)\n");
-@@ -157,6 +160,8 @@ TestConfig parse_args(int argc, char **argv, const char **lib_path) {
-       config.stress = true;
-     } else if (strncmp(argv[i], "--sync-us=", 10) == 0) {
+@@ -164,6 +167,8 @@ TestConfig parse_args(int argc, char **argv, const char **lib_path) {
        config.sync_us = atoi(argv[i] + 10);
+     } else if (strcmp(argv[i], "--no-activities") == 0) {
+       config.no_activities = true;
 +    } else if (strncmp(argv[i], "--symbol=", 9) == 0) {
 +      config.symbol = argv[i] + 9;
      } else {
        fprintf(stderr, "Unknown option: %s\n", argv[i]);
        print_usage(argv[0]);
-@@ -433,6 +438,10 @@ static __thread bool tls_should_generate_activities;
+@@ -440,6 +445,10 @@ static __thread bool tls_should_generate_activities;
  // the kernel activity's deviceId.
  static int g_num_gpus = 1;
  
@@ -402,7 +402,7 @@ index 532a8cf..5ab3da4 100644
  static CUcontext mock_context_for(uint32_t correlationId) {
    return (CUcontext)(uintptr_t)(1 + correlationId % (uint32_t)g_num_gpus);
  }
-@@ -458,6 +467,7 @@ NOINLINE CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX,
+@@ -465,6 +474,7 @@ NOINLINE CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX,
    (void)extra;
  
    // DRIVER ENTER callback
@@ -410,7 +410,7 @@ index 532a8cf..5ab3da4 100644
    tls_cbdata.callbackSite = CUPTI_API_ENTER;
    tls_cbdata.correlationId = tls_correlation_id;
    fire_cupti_callback(CUPTI_CB_DOMAIN_DRIVER_API,
-@@ -508,6 +518,7 @@ NOINLINE cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim,
+@@ -515,6 +525,7 @@ NOINLINE cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim,
    (void)stream;
  
    // RUNTIME ENTER callback
@@ -418,7 +418,7 @@ index 532a8cf..5ab3da4 100644
    tls_cbdata.callbackSite = CUPTI_API_ENTER;
    tls_cbdata.correlationId = tls_correlation_id;
    fire_cupti_callback(CUPTI_CB_DOMAIN_RUNTIME_API,
-@@ -1053,6 +1064,7 @@ int main(int argc, char **argv) {
+@@ -1061,6 +1072,7 @@ int main(int argc, char **argv) {
  
    g_num_gpus = config.num_gpus > 0 ? config.num_gpus : 1;
    g_sync_us = config.sync_us;

@@ -28,7 +28,7 @@ running cleanup() is not waited for.
  create mode 100644 test/test_exit_callbacks.c
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index db5eb79..fc7d00e 100644
+index 755ea73..72c6adf 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -239,6 +239,25 @@ if(BUILD_TESTS)
@@ -67,7 +67,7 @@ index db5eb79..fc7d00e 100644
      if(GO_EXECUTABLE)
          add_test(NAME agent-ctl COMMAND ${GO_EXECUTABLE} test -count=1 ./...
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index 1146e5c..98da61c 100644
+index 52111d7..34774a8 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -244,6 +244,17 @@ static PCRateController g_pcController;

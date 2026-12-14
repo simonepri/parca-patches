@@ -23,7 +23,7 @@ Stamp filter entries with their insertion time and drop those older than
  create mode 100644 test/test_correlation_filter_expiry.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 9c4d832..95a070c 100644
+index e39f940..6988add 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -281,6 +281,17 @@ if(BUILD_TESTS)
@@ -137,7 +137,7 @@ index 75cf4a6..71f40e9 100644
  };
  
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index f64215b..2fc0274 100644
+index ba6337c..cf759f7 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -1534,6 +1534,7 @@ private:

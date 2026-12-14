@@ -39,7 +39,7 @@ launches apart, counting only graph launches whose records are kept.
  create mode 100644 test/test_graph_launches.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 88e9db0..1779027 100644
+index 4ccccb0..9a7c14b 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -125,6 +125,7 @@ add_library(parcagpucupti SHARED
@@ -103,7 +103,7 @@ index c4182a6..a72ff1f 100644
    kernel_stats.cpp    kernel_stats probe
    device_info.cpp     device_info probe
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index 0b7ad07..d96ed4c 100644
+index 453b746..bd715a3 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -29,6 +29,7 @@
@@ -258,7 +258,7 @@ index 0b7ad07..d96ed4c 100644
          if (!pcSampling) {
            applyRateLimits();
            TokenBucket &limiter =
-@@ -2061,6 +2139,7 @@ private:
+@@ -2060,6 +2138,7 @@ private:
          // activity off) has none to match.
          if (recorded && isGraphLaunch) {
            g_graphCorrelationMap.insert(correlationId);

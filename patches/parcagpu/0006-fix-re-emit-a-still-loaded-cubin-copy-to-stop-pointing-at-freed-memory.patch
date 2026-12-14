@@ -28,7 +28,7 @@ test now re-emits a live copy (7f 45 4c 46) on every refresh, 5 of 5.
  create mode 100755 test/test-cubin-reload.sh
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 95a070c..db5eb79 100644
+index 6988add..755ea73 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -460,6 +460,8 @@ if(BUILD_TESTS)
