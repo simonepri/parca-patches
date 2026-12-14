@@ -1,0 +1,352 @@
+From 4ccbf23db2fd94c5abbe9b1aad210fbd127cfeec Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:15:22 +0000
+Subject: [PATCH] pkg/clickhouse: bound timestamp in time range queries
+
+The table is sorted by (name, sample_type, sample_unit, period_type,
+period_unit, timestamp, time_nanos), but the querier filters the time
+range on time_nanos only. Because timestamp comes first in the sorting
+key, ClickHouse cannot use a time_nanos condition to skip granules
+within a partition, so a 10-minute merge reads every granule of the
+day's partitions for the profile type.
+
+Add a timestamp condition next to every time_nanos range: in Labels,
+Values, ProfileTypes, QueryRange, QueryMerge, the profile metadata
+queries and TimeRangeFilter. timestamp is time_nanos / 1e6 with Go's
+integer division on every write path, so dividing the bounds the same
+way keeps every row of the range, and the time_nanos condition still
+decides which rows match.
+---
+ pkg/clickhouse/filter.go                  | 18 ++++-
+ pkg/clickhouse/filter_test.go             | 37 ++++++++--
+ pkg/clickhouse/querier.go                 | 51 +++++++++-----
+ pkg/clickhouse/querier_time_range_test.go | 85 +++++++++++++++++++++++
+ 4 files changed, 167 insertions(+), 24 deletions(-)
+ create mode 100644 pkg/clickhouse/querier_time_range_test.go
+
+diff --git a/pkg/clickhouse/filter.go b/pkg/clickhouse/filter.go
+index 08bf1b61..168d1c91 100644
+--- a/pkg/clickhouse/filter.go
++++ b/pkg/clickhouse/filter.go
+@@ -103,11 +103,25 @@ func matcherToSQL(m *labels.Matcher) (string, interface{}, error) {
+ 	}
+ }
+ 
+-// TimeRangeFilter generates SQL WHERE clause conditions for time range filtering.
++// TimeRangeFilter generates SQL WHERE clause conditions for time range filtering. Besides time_nanos, it bounds
++// timestamp with TimestampRangeFilter so ClickHouse can use the primary key.
+ func TimeRangeFilter(startNanos, endNanos int64) (string, []interface{}) {
+-	return "time_nanos >= ? AND time_nanos <= ?", []interface{}{startNanos, endNanos}
++	timestampFilter, args := TimestampRangeFilter(startNanos, endNanos)
++	return timestampFilter + " AND time_nanos >= ? AND time_nanos <= ?", append(args, startNanos, endNanos)
+ }
+ 
++// TimestampRangeFilter bounds the timestamp column for rows whose time_nanos lies between startNanos and endNanos,
++// inclusive or exclusive. The table is sorted by timestamp before time_nanos, so only a condition on timestamp lets
++// ClickHouse skip granules within a partition. Writers store timestamp as time_nanos / 1e6 with Go's integer
++// division, which never decreases as time_nanos grows, so dividing the bounds the same way keeps every row of the
++// range; the caller's time_nanos condition drops the extra rows from the bounds' own milliseconds.
++func TimestampRangeFilter(startNanos, endNanos int64) (string, []interface{}) {
++	return "timestamp >= ? AND timestamp <= ?", []interface{}{startNanos / nanosPerMillisecond, endNanos / nanosPerMillisecond}
++}
++
++// nanosPerMillisecond converts time_nanos to timestamp, which is in milliseconds.
++const nanosPerMillisecond = 1_000_000
++
+ // BuildWhereClause combines multiple filter conditions into a single WHERE clause.
+ func BuildWhereClause(conditions []string, allArgs []interface{}) (string, []interface{}) {
+ 	nonEmpty := make([]string, 0, len(conditions))
+diff --git a/pkg/clickhouse/filter_test.go b/pkg/clickhouse/filter_test.go
+index e6b08544..218301ac 100644
+--- a/pkg/clickhouse/filter_test.go
++++ b/pkg/clickhouse/filter_test.go
+@@ -15,6 +15,7 @@ package clickhouse
+ 
+ import (
+ 	"testing"
++	"time"
+ 
+ 	"github.com/prometheus/prometheus/model/labels"
+ 	"github.com/stretchr/testify/require"
+@@ -126,10 +127,38 @@ func TestLabelMatchersToSQL(t *testing.T) {
+ func TestTimeRangeFilter(t *testing.T) {
+ 	filter, args := TimeRangeFilter(1000000000, 2000000000)
+ 
+-	require.Equal(t, "time_nanos >= ? AND time_nanos <= ?", filter)
+-	require.Len(t, args, 2)
+-	require.Equal(t, int64(1000000000), args[0])
+-	require.Equal(t, int64(2000000000), args[1])
++	require.Equal(t, "timestamp >= ? AND timestamp <= ? AND time_nanos >= ? AND time_nanos <= ?", filter)
++	require.Equal(t, []interface{}{int64(1000), int64(2000), int64(1000000000), int64(2000000000)}, args)
++}
++
++func TestTimestampRangeFilter(t *testing.T) {
++	// The normalizer stores timestamp as time_nanos / time.Millisecond.Nanoseconds().
++	toTimestamp := func(timeNanos int64) int64 { return timeNanos / time.Millisecond.Nanoseconds() }
++
++	for _, bounds := range [][2]int64{
++		{1000000000, 2000000000},
++		{1000000001, 1999999999},
++		{1000999999, 2000999999},
++		{1000000000, 1000000000},
++		{1700000000123456789, 1700000600124456788},
++	} {
++		filter, args := TimestampRangeFilter(bounds[0], bounds[1])
++		require.Equal(t, "timestamp >= ? AND timestamp <= ?", filter)
++		require.Len(t, args, 2)
++		minTimestamp, maxTimestamp := args[0].(int64), args[1].(int64)
++
++		// Every row in the time_nanos range, including the ones at and next to either bound, keeps its timestamp
++		// within the timestamp bounds.
++		for _, timeNanos := range []int64{bounds[0], bounds[0] + 1, (bounds[0] + bounds[1]) / 2, bounds[1] - 1, bounds[1]} {
++			if timeNanos < bounds[0] || timeNanos > bounds[1] {
++				continue
++			}
++			require.GreaterOrEqual(t, toTimestamp(timeNanos), minTimestamp, "time_nanos %d", timeNanos)
++			require.LessOrEqual(t, toTimestamp(timeNanos), maxTimestamp, "time_nanos %d", timeNanos)
++		}
++		require.Equal(t, toTimestamp(bounds[0]), minTimestamp)
++		require.Equal(t, toTimestamp(bounds[1]), maxTimestamp)
++	}
+ }
+ 
+ func TestBuildWhereClause(t *testing.T) {
+diff --git a/pkg/clickhouse/querier.go b/pkg/clickhouse/querier.go
+index 96716c7b..1b6a3e7b 100644
+--- a/pkg/clickhouse/querier.go
++++ b/pkg/clickhouse/querier.go
+@@ -83,8 +83,9 @@ func (q *Querier) Labels(
+ 
+ 	// Only apply time filter if both start and end are non-zero
+ 	if start.Unix() != 0 && end.Unix() != 0 {
+-		conditions = append(conditions, "time_nanos > ? AND time_nanos < ?")
+-		args = append(args, start.UnixNano(), end.UnixNano())
++		timestampFilter, timestampArgs := TimestampRangeFilter(start.UnixNano(), end.UnixNano())
++		conditions = append(conditions, timestampFilter, "time_nanos > ? AND time_nanos < ?")
++		args = append(append(args, timestampArgs...), start.UnixNano(), end.UnixNano())
+ 	}
+ 
+ 	if profileType != "" {
+@@ -153,8 +154,9 @@ func (q *Querier) Values(
+ 
+ 	// Only apply time filter if both start and end are non-zero
+ 	if start.Unix() != 0 && end.Unix() != 0 {
+-		query += " AND time_nanos > ? AND time_nanos < ?"
+-		args = append(args, start.UnixNano(), end.UnixNano())
++		timestampFilter, timestampArgs := TimestampRangeFilter(start.UnixNano(), end.UnixNano())
++		query += " AND " + timestampFilter + " AND time_nanos > ? AND time_nanos < ?"
++		args = append(append(args, timestampArgs...), start.UnixNano(), end.UnixNano())
+ 	}
+ 
+ 	if profileType != "" {
+@@ -220,8 +222,9 @@ func (q *Querier) ProfileTypes(
+ 
+ 	// Only apply time filter if both start and end are non-zero
+ 	if start.Unix() != 0 && end.Unix() != 0 {
+-		query += " WHERE time_nanos > ? AND time_nanos < ?"
+-		args = append(args, start.UnixNano(), end.UnixNano())
++		timestampFilter, timestampArgs := TimestampRangeFilter(start.UnixNano(), end.UnixNano())
++		query += " WHERE " + timestampFilter + " AND time_nanos > ? AND time_nanos < ?"
++		args = append(append(args, timestampArgs...), start.UnixNano(), end.UnixNano())
+ 	}
+ 
+ 	rows, err := q.client.Query(ctx, query, args...)
+@@ -302,6 +305,9 @@ func (q *Querier) QueryRange(
+ 	// Build profile type filter
+ 	profileFilter, profileArgs := ProfileTypeFilter(qp)
+ 
++	// Build time range filter
++	timeFilter, timeArgs := TimeRangeFilter(start, end)
++
+ 	// Build label matchers filter
+ 	labelFilter, labelArgs, err := LabelMatchersToSQL(qp.Matchers)
+ 	if err != nil {
+@@ -336,13 +342,13 @@ func (q *Querier) QueryRange(
+ 			%s
+ 		FROM %s
+ 		WHERE %s
+-		  AND time_nanos >= ? AND time_nanos <= ?
+-	`, sumBySelects, table, profileFilter)
++		  AND %s
++	`, sumBySelects, table, profileFilter, timeFilter)
+ 
+ 	// Build args in the correct order matching placeholder positions
+ 	args := []interface{}{step.Nanoseconds(), step.Nanoseconds()}
+ 	args = append(args, profileArgs...)
+-	args = append(args, start, end)
++	args = append(args, timeArgs...)
+ 
+ 	if labelFilter != "" {
+ 		innerQuery += " AND " + labelFilter
+@@ -577,6 +583,9 @@ func (q *Querier) QueryMerge(
+ 	// Build profile type filter
+ 	profileFilter, profileArgs := ProfileTypeFilter(qp)
+ 
++	// Build time range filter
++	timeFilter, timeArgs := TimeRangeFilter(startNanos, endNanos)
++
+ 	// Build label matchers filter
+ 	labelFilter, labelArgs, err := LabelMatchersToSQL(qp.Matchers)
+ 	if err != nil {
+@@ -622,12 +631,12 @@ func (q *Querier) QueryMerge(
+ 			period as sample_period
+ 		FROM %s
+ 		WHERE %s
+-		  AND time_nanos >= ? AND time_nanos <= ?
+-	`, queryDuration, table, profileFilter)
++		  AND %s
++	`, queryDuration, table, profileFilter, timeFilter)
+ 
+ 	// Build args in the correct order matching placeholder positions
+ 	args := append([]interface{}{}, profileArgs...)
+-	args = append(args, startNanos, endNanos)
++	args = append(args, timeArgs...)
+ 
+ 	if labelFilter != "" {
+ 		sqlQuery += " AND " + labelFilter
+@@ -692,6 +701,9 @@ func (q *Querier) GetProfileMetadataMappings(
+ 	// Build profile type filter
+ 	profileFilter, profileArgs := ProfileTypeFilter(qp)
+ 
++	// Build time range filter
++	timeFilter, timeArgs := TimeRangeFilter(startNanos, endNanos)
++
+ 	// Build label matchers filter
+ 	labelFilter, labelArgs, err := LabelMatchersToSQL(qp.Matchers)
+ 	if err != nil {
+@@ -702,12 +714,12 @@ func (q *Querier) GetProfileMetadataMappings(
+ 		SELECT DISTINCT arrayJoin(stacktrace.mapping_file) as mapping_file
+ 		FROM %s
+ 		WHERE %s
+-		  AND time_nanos >= ? AND time_nanos <= ?
+-	`, table, profileFilter)
++		  AND %s
++	`, table, profileFilter, timeFilter)
+ 
+ 	// Args must be in same order as placeholders: profileArgs, then time args, then label args
+ 	args := append([]interface{}{}, profileArgs...)
+-	args = append(args, startNanos, endNanos)
++	args = append(args, timeArgs...)
+ 
+ 	if labelFilter != "" {
+ 		sqlQuery += " AND " + labelFilter
+@@ -759,6 +771,9 @@ func (q *Querier) GetProfileMetadataLabels(
+ 	// Build profile type filter
+ 	profileFilter, profileArgs := ProfileTypeFilter(qp)
+ 
++	// Build time range filter
++	timeFilter, timeArgs := TimeRangeFilter(startNanos, endNanos)
++
+ 	// Build label matchers filter
+ 	labelFilter, labelArgs, err := LabelMatchersToSQL(qp.Matchers)
+ 	if err != nil {
+@@ -769,12 +784,12 @@ func (q *Querier) GetProfileMetadataLabels(
+ 		SELECT DISTINCT arrayJoin(JSONAllPaths(labels)) as label_name
+ 		FROM %s
+ 		WHERE %s
+-		  AND time_nanos >= ? AND time_nanos <= ?
+-	`, table, profileFilter)
++		  AND %s
++	`, table, profileFilter, timeFilter)
+ 
+ 	// Args must be in same order as placeholders: profileArgs, then time args, then label args
+ 	args := append([]interface{}{}, profileArgs...)
+-	args = append(args, startNanos, endNanos)
++	args = append(args, timeArgs...)
+ 
+ 	if labelFilter != "" {
+ 		sqlQuery += " AND " + labelFilter
+diff --git a/pkg/clickhouse/querier_time_range_test.go b/pkg/clickhouse/querier_time_range_test.go
+new file mode 100644
+index 00000000..60c0faa5
+--- /dev/null
++++ b/pkg/clickhouse/querier_time_range_test.go
+@@ -0,0 +1,85 @@
++// Copyright 2024-2026 The Parca Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package clickhouse
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
++	"github.com/stretchr/testify/require"
++	"go.opentelemetry.io/otel/trace/noop"
++)
++
++var errQueryRecorded = errors.New("query recorded")
++
++// recordingConn records the statement of every query and fails it, so a querier method returns right after sending
++// its statement.
++type recordingConn struct {
++	driver.Conn
++	statements []string
++}
++
++func (c *recordingConn) Query(_ context.Context, query string, args ...any) (driver.Rows, error) {
++	// Inline the arguments so the test checks which value each placeholder gets.
++	var b strings.Builder
++	parts := strings.Split(query, "?")
++	for i, part := range parts {
++		b.WriteString(part)
++		if i < len(args) && i < len(parts)-1 {
++			fmt.Fprint(&b, args[i])
++		}
++	}
++	c.statements = append(c.statements, strings.Join(strings.Fields(b.String()), " "))
++	return nil, errQueryRecorded
++}
++
++func TestTimeRangeQueriesBoundTimestamp(t *testing.T) {
++	ctx := context.Background()
++	conn := &recordingConn{}
++	q := &Querier{
++		client: &Client{conn: conn, cfg: Config{Database: "parca", Table: "stacktraces"}},
++		tracer: noop.NewTracerProvider().Tracer(""),
++	}
++
++	// Both bounds fall inside a millisecond, so the timestamp bounds must round them toward zero.
++	start := time.Unix(1700000000, 123456789)
++	end := start.Add(10*time.Minute + 999999)
++	const query = "parca_agent:samples:count:cpu:nanoseconds:delta{}"
++
++	_, err := q.Labels(ctx, nil, start, end, "")
++	require.ErrorIs(t, err, errQueryRecorded)
++	_, err = q.Values(ctx, "pod", nil, start, end, "")
++	require.ErrorIs(t, err, errQueryRecorded)
++	_, err = q.ProfileTypes(ctx, start, end)
++	require.ErrorIs(t, err, errQueryRecorded)
++	_, err = q.QueryRange(ctx, query, start, end, time.Minute, 0, nil)
++	require.ErrorIs(t, err, errQueryRecorded)
++	_, err = q.QueryMerge(ctx, query, start, end, nil, false, "")
++	require.ErrorIs(t, err, errQueryRecorded)
++	_, err = q.GetProfileMetadataMappings(ctx, query, start, end)
++	require.ErrorIs(t, err, errQueryRecorded)
++	_, err = q.GetProfileMetadataLabels(ctx, query, start, end)
++	require.ErrorIs(t, err, errQueryRecorded)
++
++	require.Len(t, conn.statements, 7)
++	for i, statement := range conn.statements {
++		require.Contains(t, statement, "timestamp >= 1700000000123 AND timestamp <= 1700000600124", "statement %d: %s", i, statement)
++		require.Regexp(t, `time_nanos >=? 1700000000123456789 AND time_nanos <=? 1700000600124456788`, statement, "statement %d", i)
++	}
++}
+-- 
+2.53.0
+

@@ -1,0 +1,37 @@
+From 788b95b2bcfebb91c46f4c66634edc649809fd1c Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:06:25 +0000
+Subject: [PATCH] pkg/clickhouse: compress the connection with LZ4
+
+The ClickHouse client sets no compression, so query results cross the
+network uncompressed. A merge query returns every stack with its
+mapping files and function names, which repeat on almost every row, so
+a 10-minute merge over a large fleet sends about 17 GiB to Parca and
+spends most of its time in the transfer.
+
+Enable LZ4 on the native connection, which every ClickHouse server
+supports. The server then compresses result blocks, and the client
+compresses inserted blocks, at little CPU cost.
+---
+ pkg/clickhouse/client.go | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/pkg/clickhouse/client.go b/pkg/clickhouse/client.go
+index d96c7ac9..1c809c2e 100644
+--- a/pkg/clickhouse/client.go
++++ b/pkg/clickhouse/client.go
+@@ -55,6 +55,11 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
+ 		opts.TLS = &tls.Config{}
+ 	}
+ 
++	// Compress the blocks sent both ways. Merge queries return the stack of every sample, whose mapping files and
++	// function names repeat on almost every row, so their results shrink many times over and spend far less time
++	// on the network. Every ClickHouse server supports LZ4 on the native protocol.
++	opts.Compression = &clickhouse.Compression{Method: clickhouse.CompressionLZ4}
++
+ 	conn, err := clickhouse.Open(opts)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to open ClickHouse connection: %w", err)
+-- 
+2.53.0
+
