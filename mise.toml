@@ -18,7 +18,7 @@ PARCAGPU_PATCH_VERSION = "0.2.6"
 PARCAGPU_IMAGE = "ghcr.io/simonepri/parcagpu"
 PARCAGPU_IMAGE_TAG = "{{env.PARCAGPU_UPSTREAM | truncate(length=7, end='')}}-p{{env.PARCAGPU_PATCH_VERSION}}"
 # renovate: datasource=git-refs depName=parca-dev/parca-agent branch=main
-PARCA_AGENT_UPSTREAM = "84bca8b8abf339f0c0dc8a89754be3c5d71f35ec"
+PARCA_AGENT_UPSTREAM = "8b0b48be730b0da9fc7627bc55c6fb611051125e"
 PARCA_AGENT_PATCH_VERSION = "0.3.2"
 PARCA_AGENT_IMAGE = "ghcr.io/simonepri/parca-agent"
 PARCA_AGENT_IMAGE_TAG = "{{env.PARCA_AGENT_UPSTREAM | truncate(length=7, end='')}}-p{{env.PARCA_AGENT_PATCH_VERSION}}"
@@ -93,8 +93,8 @@ description = "Run the patched parca-agent unit tests for the packages the patch
 dir = "third_party/parca-agent"
 depends = ["patch:parca-agent"]
 run = [
-  "go test -race ./parcagpu/control/... ./reporter/metadata/...",
-  "cd ebpf-profiler && go test -race ./processmanager/...",
+  "go test -race ./parcagpu/... ./reporter/... ./flags/...",
+  "cd ebpf-profiler && go test -race ./processmanager/... ./interpreter/gpu/...",
 ]
 
 [tasks.test]

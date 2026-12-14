@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 15:53:20 +0000
+Subject: [PATCH] gpu: release matched graph traces early and keep pcTraces
+ only with PC sampling
+
+A graph launch trace stays in tracesAwaitingTimes after it matches a kernel
+record, since more of the graph's kernels share its correlation ID. It was
+only evicted at maxEntryAge (60 s), counted in cuda_traces_cleared, and
+counted in cuda_traces_awaiting_times until then, so every graph launch
+looked like an unmatched trace and was held a minute. pcTraces also kept
+every launch trace for 60 s for PC sample correlation, even in processes
+that never sample PCs.
+
+A matched graph trace is now released graphKernelWait (5 s) after its
+latest kernel record, and neither counts as awaiting nor as cleared.
+Traces enter pcTraces only once the process has set PC sampling up, which
+its stall reason map shows. A PC sample still finds a launch whose kernel
+record hasn't arrived in tracesAwaitingTimes.
+---
+ interpreter/gpu/cuda.go            | 52 ++++++++++++++++---
+ interpreter/gpu/graph_hold_test.go | 83 ++++++++++++++++++++++++++++++
+ interpreter/gpu/stallreason.go     |  8 +++
+ 3 files changed, 135 insertions(+), 8 deletions(-)
+ create mode 100644 interpreter/gpu/graph_hold_test.go
+
+diff --git a/interpreter/gpu/cuda.go b/interpreter/gpu/cuda.go
+index df756fa..581fd9f 100644
+--- a/interpreter/gpu/cuda.go
++++ b/interpreter/gpu/cuda.go
+@@ -296,6 +296,10 @@ type SymbolizedCudaTrace struct {
+ 	// pcTraces/tracesAwaitingTimes. Used to measure wait time when the timing
+ 	// event arrives, or age at eviction. Unset when StoredAtNs is 0.
+ 	StoredAtNs int64
++
++	// lastKernelNs is when the latest kernel record matched this graph
++	// launch trace, or 0 if none has.
++	lastKernelNs int64
+ }
+ 
+ // CudaTraceOutput is a fully completed CUDA trace ready for reporting.
+@@ -634,7 +638,8 @@ func (f *gpuTraceFixer) addSingleTrace(trace *libpf.Trace, meta *samples.TraceEv
+ 		f.maxCorrelationId = correlationID
+ 	}
+ 
+-	// Always store for PC sample correlation, even if timing already arrived.
++	// Store for PC sample correlation, even if timing already arrived. Only
++	// a process that set PC sampling up can have PC samples to correlate.
+ 	nowNs := time.Now().UnixNano()
+ 	st := &SymbolizedCudaTrace{
+ 		Trace:         trace,
+@@ -644,7 +649,9 @@ func (f *gpuTraceFixer) addSingleTrace(trace *libpf.Trace, meta *samples.TraceEv
+ 		CBID:          cbid,
+ 		StoredAtNs:    nowNs,
+ 	}
+-	f.pcTraces[correlationID] = st
++	if pcSamplingSetUp(meta.PID) {
++		f.pcTraces[correlationID] = st
++	}
+ 
+ 	// Resolve any PC samples that arrived before this trace.  Emit all of them
+ 	// from a single goroutine — spawning one per sample would burn scheduler
+@@ -681,8 +688,8 @@ func (f *gpuTraceFixer) addSingleTrace(trace *libpf.Trace, meta *samples.TraceEv
+ 		return out, true
+ 	}
+ 
+-	// Store trace for future timing events (reuse the pcTraces entry).
+-	f.tracesAwaitingTimes[correlationID] = f.pcTraces[correlationID]
++	// Store trace for future timing events.
++	f.tracesAwaitingTimes[correlationID] = st
+ 	return CudaTraceOutput{}, false
+ }
+ 
+@@ -699,6 +706,7 @@ func (f *gpuTraceFixer) addGraphTrace(trace *libpf.Trace, meta *samples.TraceEve
+ 
+ 	nowNs := time.Now().UnixNano()
+ 	var outputs []CudaTraceOutput
++	var lastKernelNs int64
+ 	evs, ok := f.timesAwaitingTraces[correlationID]
+ 	if ok && len(evs) > 0 {
+ 		if waitLogEnabled {
+@@ -715,6 +723,7 @@ func (f *gpuTraceFixer) addGraphTrace(trace *libpf.Trace, meta *samples.TraceEve
+ 		}
+ 		delete(f.timesAwaitingTraces, correlationID)
+ 		delete(f.timesStoredAtNs, correlationID)
++		lastKernelNs = nowNs
+ 	}
+ 
+ 	// Always store for future timing events
+@@ -725,9 +734,12 @@ func (f *gpuTraceFixer) addGraphTrace(trace *libpf.Trace, meta *samples.TraceEve
+ 		CorrelationID: correlationID,
+ 		CBID:          cbid,
+ 		StoredAtNs:    nowNs,
++		lastKernelNs:  lastKernelNs,
+ 	}
+ 	f.tracesAwaitingTimes[correlationID] = st
+-	f.pcTraces[correlationID] = st
++	if pcSamplingSetUp(meta.PID) {
++		f.pcTraces[correlationID] = st
++	}
+ 	return outputs
+ }
+ 
+@@ -747,6 +759,8 @@ func (f *gpuTraceFixer) addTime(ev *CuptiKernelEvent) (CudaTraceOutput, bool) {
+ 		}
+ 		if ev.Graph == 0 {
+ 			delete(f.tracesAwaitingTimes, ev.Id)
++		} else {
++			st.lastKernelNs = time.Now().UnixNano()
+ 		}
+ 		return f.prepTrace(st.Trace, st.Meta, st.CUDAFrameIdx, ev), true
+ 	}
+@@ -878,6 +892,13 @@ type fixerStats struct {
+ // PyTorch ~5K kernels/sec, where 5K correlation IDs are ~1 second.)
+ const maxEntryAge = 60 * time.Second
+ 
++// graphKernelWait is how long a graph launch trace that already matched a
++// kernel record stays in tracesAwaitingTimes after its latest one. A
++// graph's kernel records reach the agent within a few CUPTI flushes (every
++// second) and agent batch flushes (every 2 s) of each other, so a matched
++// trace no longer needs to wait maxEntryAge for more.
++const graphKernelWait = 5 * time.Second
++
+ const (
+ 	clearTriggerThreshold = 100000
+ 	retentionWindow       = 50000
+@@ -947,10 +968,18 @@ func sweepFixers(nowNs int64) fixerStats {
+ // map-size thresholds, those outside retentionWindow. Caller must hold f.mu.
+ func (f *gpuTraceFixer) clearAt(nowNs int64) fixerStats {
+ 	timesLen := len(f.timesAwaitingTraces)
+-	tracesLen := len(f.tracesAwaitingTimes)
++	// A graph launch trace that matched a kernel record is kept only for
++	// more of the graph's kernels: it isn't awaiting, and its eviction
++	// isn't a cleared trace.
++	tracesLen := 0
++	for _, st := range f.tracesAwaitingTimes {
++		if st.lastKernelNs == 0 {
++			tracesLen++
++		}
++	}
+ 	stats := fixerStats{timesLen: timesLen, tracesLen: tracesLen}
+ 
+-	overThreshold := timesLen > clearTriggerThreshold || tracesLen > clearTriggerThreshold ||
++	overThreshold := timesLen > clearTriggerThreshold || len(f.tracesAwaitingTimes) > clearTriggerThreshold ||
+ 		len(f.pcTraces) > clearTriggerThreshold || len(f.pendingPCSamples) > clearTriggerThreshold
+ 	cutoffNs := nowNs - maxEntryAge.Nanoseconds()
+ 	evict := func(k uint32, storedAtNs int64) bool {
+@@ -975,10 +1004,18 @@ func (f *gpuTraceFixer) clearAt(nowNs int64) fixerStats {
+ 		delete(f.timesAwaitingTraces, k)
+ 		delete(f.timesStoredAtNs, k)
+ 	}
++	graphCutoffNs := nowNs - graphKernelWait.Nanoseconds()
+ 	for k, st := range f.tracesAwaitingTimes {
++		if st.lastKernelNs != 0 {
++			if st.lastKernelNs < graphCutoffNs || evict(k, st.StoredAtNs) {
++				delete(f.tracesAwaitingTimes, k)
++			}
++			continue
++		}
+ 		if !evict(k, st.StoredAtNs) {
+ 			continue
+ 		}
++		stats.tracesCleared++
+ 		if waitLogEnabled {
+ 			logWait("trace_aw_time", "evicted", nowNs-st.StoredAtNs, k,
+ 				uint32(st.Meta.PID))
+@@ -1013,7 +1050,6 @@ func (f *gpuTraceFixer) clearAt(nowNs int64) fixerStats {
+ 	}
+ 
+ 	stats.timesCleared = timesLen - len(f.timesAwaitingTraces)
+-	stats.tracesCleared = tracesLen - len(f.tracesAwaitingTimes)
+ 	return stats
+ }
+ 
+diff --git a/interpreter/gpu/graph_hold_test.go b/interpreter/gpu/graph_hold_test.go
+new file mode 100644
+index 0000000..6837562
+--- /dev/null
++++ b/interpreter/gpu/graph_hold_test.go
+@@ -0,0 +1,83 @@
++// Copyright The OpenTelemetry Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package gpu
++
++import (
++	"testing"
++	"time"
++	"unique"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"go.opentelemetry.io/ebpf-profiler/libpf"
++	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
++)
++
++// emptyFixer is a fixer with no PC sampling, for tests.
++func emptyFixer() *gpuTraceFixer {
++	return &gpuTraceFixer{
++		timesAwaitingTraces: make(map[uint32][]CuptiKernelEvent),
++		tracesAwaitingTimes: make(map[uint32]*SymbolizedCudaTrace),
++		timesStoredAtNs:     make(map[uint32]int64),
++		pcTraces:            make(map[uint32]*SymbolizedCudaTrace),
++		pendingPCSamples:    make(map[uint32][]pendingPCSample),
++	}
++}
++
++func cudaTrace() *libpf.Trace {
++	return &libpf.Trace{Frames: libpf.Frames{
++		unique.Make(libpf.Frame{Type: libpf.CUDAKernelFrame}),
++	}}
++}
++
++// TestMatchedGraphTraceReleased checks that a graph launch trace that got
++// its kernel records leaves tracesAwaitingTimes graphKernelWait after the
++// last one, and is neither counted as awaiting nor as cleared.
++func TestMatchedGraphTraceReleased(t *testing.T) {
++	const pid, corr = 540, 7
++	f := emptyFixer()
++	meta := &samples.TraceEventMeta{PID: pid}
++	assert.Empty(t, f.addGraphTrace(cudaTrace(), meta, 0, corr, -CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch))
++	// One unmatched graph trace, which still counts.
++	assert.Empty(t, f.addGraphTrace(cudaTrace(), meta, 0, corr+1, -CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch))
++
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	for range 3 {
++		_, ok := f.addTime(&CuptiKernelEvent{Pid: pid, Id: corr, Graph: 1, Start: 1, End: 2})
++		require.True(t, ok)
++	}
++	now := time.Now().UnixNano()
++
++	stats := f.clearAt(now + time.Second.Nanoseconds())
++	assert.Contains(t, f.tracesAwaitingTimes, uint32(corr), "more kernels may still come")
++	assert.Equal(t, 1, stats.tracesLen, "a matched graph trace isn't awaiting")
++
++	stats = f.clearAt(now + (graphKernelWait + time.Second).Nanoseconds())
++	assert.NotContains(t, f.tracesAwaitingTimes, uint32(corr))
++	assert.Contains(t, f.tracesAwaitingTimes, uint32(corr+1), "unmatched graph trace stays")
++	assert.Zero(t, stats.tracesCleared, "a matched graph trace isn't cleared")
++}
++
++// TestPCTracesOnlyWithPCSampling checks that traces are kept for PC sample
++// correlation only once the process has set PC sampling up (its stall
++// reason map arrived), and that a trace still awaiting its kernel record is
++// found for a PC sample without it.
++func TestPCTracesOnlyWithPCSampling(t *testing.T) {
++	const pid = 541
++	t.Cleanup(func() { DeleteStallReasonMap(pid) })
++	f := emptyFixer()
++	meta := &samples.TraceEventMeta{PID: pid}
++
++	_, ok := f.addSingleTrace(cudaTrace(), meta, 0, 1, 211)
++	require.False(t, ok)
++	assert.Empty(t, f.pcTraces, "no PC sampling, no pcTraces")
++	assert.NotNil(t, f.lookupTraceForPC(1), "an awaiting trace is still found")
++
++	StoreStallReasonMap(pid, []libpf.String{libpf.Intern("stall")})
++	_, ok = f.addSingleTrace(cudaTrace(), meta, 0, 2, 211)
++	require.False(t, ok)
++	assert.Contains(t, f.pcTraces, uint32(2))
++}
+diff --git a/interpreter/gpu/stallreason.go b/interpreter/gpu/stallreason.go
+index 05e02a1..bf9697a 100644
+--- a/interpreter/gpu/stallreason.go
++++ b/interpreter/gpu/stallreason.go
+@@ -56,3 +56,11 @@ func LookupStallReason(pid uint32, index uint32) libpf.String {
+ func DeleteStallReasonMap(pid uint32) {
+ 	stallReasonMaps.Delete(pid)
+ }
++
++// pcSamplingSetUp reports whether pid has set PC sampling up: parcagpu
++// builds and emits the stall reason map only once PC sampling is enabled on
++// one of the process's contexts.
++func pcSamplingSetUp(pid libpf.PID) bool {
++	_, ok := stallReasonMaps.Load(uint32(pid))
++	return ok
++}
+-- 
+2.53.0
+
