@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Wed, 9 Dec 2026 23:41:10 +0000
+Date: Sun, 13 Dec 2026 23:56:44 +0000
 Subject: [PATCH] fix: record kernel activity in windows instead of on every
  launch
 
@@ -24,12 +24,24 @@ during stream capture, PC sampling holds activity off through the same
 switch, and cuptiActivityEnable/Disable are resolved at init. Because
 kernel_stats now sees only recorded launches, it scales executions and
 total time by all/recorded launches and sets KERNEL_STATS_FLAG_SAMPLED.
+
+Every launch reported to a consumer counts toward the 3000-event flush,
+and only a completed activity buffer resets the count. While a context
+samples PC, kernel activity is off and its launches are reported without
+being recorded, so no buffer comes to reset the count: application
+threads then call cuptiActivityFlushAll from their launch callbacks,
+once every 3000 such launches. In the mock workload with PC sampling
+windows open most of the time and no kernel records, two threads made 43
+unforced flushes in 6 s.
+
+Count only the launches CUPTI records, the ones whose kernels bring
+buffers to flush.
 ---
- CMakeLists.txt                |  18 +++
+ CMakeLists.txt                |  20 +++
  README.md                     |   9 +-
  ebpf/cupti_bpf.h              |   3 +
  src/agent_ctl.cpp             |   5 +-
- src/cupti.cpp                 | 118 ++++++++++++--
+ src/cupti.cpp                 | 124 +++++++++++++--
  src/env_config.cpp            |  18 +++
  src/kernel_activity.cpp       | 150 ++++++++++++++++++
  src/kernel_activity.h         | 149 ++++++++++++++++++
@@ -37,14 +49,19 @@ total time by all/recorded launches and sets KERNEL_STATS_FLAG_SAMPLED.
  src/kernel_stats.h            |  14 +-
  src/parcagpu_ctl.h            |  13 +-
  src/pc_sampling.cpp           |  14 +-
+ test/test-flush-count.sh      |  76 +++++++++
+ test/test-log.sh              |   2 +-
+ test/test-pc-mock.sh          | 177 +++++++++++----------
+ test/test_cupti_prof.c        |  18 ++-
  test/test_kernel_activity.cpp | 280 ++++++++++++++++++++++++++++++++++
- 13 files changed, 797 insertions(+), 37 deletions(-)
+ 17 files changed, 988 insertions(+), 127 deletions(-)
  create mode 100644 src/kernel_activity.cpp
  create mode 100644 src/kernel_activity.h
+ create mode 100755 test/test-flush-count.sh
  create mode 100644 test/test_kernel_activity.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index d925ec9..31377c4 100644
+index e31176c..e39f940 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -125,6 +125,7 @@ add_library(parcagpucupti SHARED
@@ -55,7 +72,7 @@ index d925ec9..31377c4 100644
      src/kernel_stats.cpp
      src/log.cpp
      src/nvtx_collector.cpp
-@@ -314,6 +315,21 @@ if(BUILD_TESTS)
+@@ -358,6 +359,21 @@ if(BUILD_TESTS)
          RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
      )
  
@@ -77,7 +94,7 @@ index d925ec9..31377c4 100644
      # ---- CTest registration ------------------------------------------------
      #
      # Labels select what runs where:
-@@ -369,6 +385,8 @@ if(BUILD_TESTS)
+@@ -417,6 +433,8 @@ if(BUILD_TESTS)
      # entropy.
      parcagpu_test(gate LABELS unit
          COMMAND setarch -R ${PARCAGPU_TEST_BIN}/test_gate)
@@ -86,6 +103,15 @@ index d925ec9..31377c4 100644
  
      # mock
      parcagpu_test(cupti-prof LABELS mock
+@@ -451,6 +469,8 @@ if(BUILD_TESTS)
+     parcagpu_test(pc-mock LABELS root
+         REQUIRES ${PARCAGPU_BPF_PARSER}
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-pc-mock.sh)
++    parcagpu_test(flush-count LABELS root
++        COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-flush-count.sh)
+     parcagpu_test(nvtx-real LABELS root
+         REQUIRES ${PARCAGPU_BPF_PARSER}
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-nvtx-real.sh)
 diff --git a/README.md b/README.md
 index 0a42a23..a8d6a5d 100644
 --- a/README.md
@@ -159,7 +185,7 @@ index 889da7f..ee48528 100644
  uint32_t g_envFeatures = PARCAGPU_FEATURE_KERNEL_STATS;
  
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index ec4266f..462ab41 100644
+index c1ec46b..ba6337c 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -29,6 +29,7 @@
@@ -347,7 +373,13 @@ index ec4266f..462ab41 100644
            applyRateLimits();
            TokenBucket &limiter =
                isGraphLaunch ? graphCallbackLimiter : callbackLimiter;
-@@ -1832,12 +1925,13 @@ private:
+@@ -1826,23 +1919,28 @@ private:
+           }
+         }
+ 
+-        profiler.outstandingEvents++;
+         // Emit USDT probe with signed cbid (negative for driver, positive for
+         // runtime)
          PARCAGPU_CUDA_CORRELATION(correlationId, signedCbid, name);
  
          // Insert into correlation filter so we can match kernel activities
@@ -364,6 +396,16 @@ index ec4266f..462ab41 100644
            g_correlationFilter.insert(correlationId);
            PLOG_TRACE(kLogComponent,
                       "Inserted correlationId=%u into correlation filter",
+                      correlationId);
+         }
++        // Only recorded launches bring buffers to flush: while PC sampling
++        // turns kernel activity off, no buffer completes to reset the count,
++        // and every unrecorded launch would bring a flush closer.
++        if (recorded)
++          profiler.outstandingEvents++;
+ 
+         // Flush if too many events pile up
+         if (profiler.outstandingEvents > 3000) {
 diff --git a/src/env_config.cpp b/src/env_config.cpp
 index dc93e2f..d0e654b 100644
 --- a/src/env_config.cpp
@@ -885,7 +927,7 @@ index 61f361f..107fd9d 100644
  enum {
    PARCAGPU_PC_OFF = 0,
 diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
-index a20ff6a..4276046 100644
+index ccabd20..2fd849f 100644
 --- a/src/pc_sampling.cpp
 +++ b/src/pc_sampling.cpp
 @@ -5,6 +5,7 @@
@@ -896,7 +938,7 @@ index a20ff6a..4276046 100644
  #include "log.h"
  #include "parcagpu_ctl.h"
  #include "pc_gate.h"
-@@ -1289,21 +1290,20 @@ bool PCSampling::finalize(CUcontext context) {
+@@ -1252,21 +1253,20 @@ bool PCSampling::finalize(CUcontext context) {
  // sampling is enabled, throughput stays within ~1% of PC sampling off. So
  // kernel activity (kernel_executed, kernel_stats, activity_batch) pauses for
  // the process from the first context set up for PC sampling until the last
@@ -924,6 +966,377 @@ index a20ff6a..4276046 100644
  }
  
  void PCSampling::loadModule(const char *cubin, size_t cubinSize,
+diff --git a/test/test-flush-count.sh b/test/test-flush-count.sh
+new file mode 100755
+index 0000000..e8f4f17
+--- /dev/null
++++ b/test/test-flush-count.sh
+@@ -0,0 +1,76 @@
++#!/bin/bash
++# Checks that launches CUPTI doesn't record don't bring on activity flushes
++# from application threads. With PC sampling on, kernel activity is off, so
++# no buffer completes to reset the flush count: if every reported launch
++# counted, the launch callbacks would call cuptiActivityFlushAll every 3000
++# launches. Runs the mock workload with PC sampling windows open nearly all
++# the time and no kernel records, under bpftrace to raise the cuda_correlation
++# semaphore (launches are reported only while a consumer is attached), and
++# expects no unforced flush.
++#
++# Prerequisites: make local, bpftrace, root (re-executes itself with sudo)
++set -euo pipefail
++
++if [ "$(id -u)" -ne 0 ]; then
++  exec sudo -E env "PATH=$PATH" "$0" "$@"
++fi
++
++SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
++ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
++BUILD_DIR="${TEST_BUILD_DIR:-$ROOT/build-local}"
++LIB="$BUILD_DIR/lib/libparcagpucupti.so"
++TEST_BIN="$BUILD_DIR/bin/test_cupti_prof"
++for f in "$LIB" "$TEST_BIN"; do
++  [ -f "$f" ] || { echo "error: $f not found (run 'make local')" >&2; exit 1; }
++done
++command -v bpftrace >/dev/null || { echo "error: bpftrace not found" >&2; exit 1; }
++
++WORK="$(mktemp -d "${TMPDIR:-/tmp}/parcagpu-flush-count.XXXXXX")"
++cleanup() {
++  local rc=$?
++  [ -n "${TEST_PID:-}" ] && kill "$TEST_PID" 2>/dev/null || true
++  [ -n "${SEM_PID:-}" ] && kill "$SEM_PID" 2>/dev/null || true
++  wait 2>/dev/null || true
++  if [ "$rc" -eq 0 ]; then
++    rm -rf "$WORK"
++  else
++    echo "logs kept in $WORK" >&2
++  fi
++}
++trap cleanup EXIT
++
++env LD_LIBRARY_PATH="$BUILD_DIR/lib:${LD_LIBRARY_PATH:-}" \
++  PARCAGPU_PC_SAMPLING_RATE=100000 \
++  "$TEST_BIN" "$LIB" --threads=2 --launch-rate=20000 --duration=8 \
++  --no-activities > "$WORK/test.log" 2>&1 &
++TEST_PID=$!
++while kill -0 "$TEST_PID" 2>/dev/null &&
++      ! grep -q libparcagpucupti "/proc/$TEST_PID/maps" 2>/dev/null; do
++  sleep 0.1
++done
++bpftrace -p "$TEST_PID" -e "usdt:$LIB:parcagpu:cuda_correlation { @n = count(); }" \
++  > "$WORK/sem.log" 2>&1 &
++SEM_PID=$!
++
++wait "$TEST_PID" 2>/dev/null || true
++TEST_PID=""
++kill "$SEM_PID" 2>/dev/null || true
++wait "$SEM_PID" 2>/dev/null || true
++SEM_PID=""
++
++reported="$(sed -n 's/^@n: \([0-9]*\)$/\1/p' "$WORK/sem.log")"
++starts="$(sed -n 's/.*pc_sampling summary: starts=\([0-9]*\).*/\1/p' "$WORK/test.log")"
++flushes="$(grep -c 'cuptiActivityFlushAll(flag=0)' "$WORK/test.log" || true)"
++echo "reported launches: ${reported:-0}, PC sampling windows: ${starts:-0}, unforced flushes: $flushes"
++
++fail=0
++# Enough reported launches that counting them all would have flushed.
++if [ "${reported:-0}" -lt 6000 ]; then
++  echo "FAIL: only ${reported:-0} launches reported, want >= 6000"
++  fail=1
++fi
++if [ "$flushes" -ne 0 ]; then
++  echo "FAIL: $flushes unforced activity flushes from launch callbacks, want 0"
++  fail=1
++fi
++[ "$fail" -eq 0 ] && echo "PASS" || { tail -20 "$WORK/test.log"; exit 1; }
+diff --git a/test/test-log.sh b/test/test-log.sh
+index 2fa5ee9..f8b2e47 100755
+--- a/test/test-log.sh
++++ b/test/test-log.sh
+@@ -129,7 +129,7 @@ check_expr "build record not on error" "[ $(count "^E .*: version=" "$BT_LOG") -
+ check_expr "startup record carries the version" \
+   "[ $(count "^L2 .* cupti: parcagpu ${BUILD_VERSION//+/\\+} active: " "$BT_LOG") -eq 1 ]"
+ check_expr "startup record says kernel activity is on" \
+-  "[ $(count "^L2 .* active: .*, kernel activity on, " "$BT_LOG") -eq 1 ]"
++  "[ $(count "^L2 .* active: .*, kernel activity on \\(in windows\\), " "$BT_LOG") -eq 1 ]"
+ check_expr "warnings replayed once on error" \
+   "[ $(count "^E code=0 env_config: " "$BT_LOG") -eq 2 ]"
+ check_expr "info not on error" "[ $(count "^E .* active: " "$BT_LOG") -eq 0 ]"
+diff --git a/test/test-pc-mock.sh b/test/test-pc-mock.sh
+index 0c6de8c..366f72b 100755
+--- a/test/test-pc-mock.sh
++++ b/test/test-pc-mock.sh
+@@ -3,11 +3,12 @@
+ # with BPF activity parser. Verifies stall reason map, PC samples, and
+ # cubin loading WITHOUT requiring a real GPU.
+ #
+-# Also drives a mix of CUDA graph launches (--graph-rate): half the launches
+-# fan one correlation ID out into many kernel activity records with a nonzero
+-# graphId. We verify those graph kernels are profiled (emitted) rather than
+-# filtered, and that the driver cuGraphLaunch cbid is subscribed — i.e. the
+-# PC-sampling rewrite did not break graph-launch profiling.
++# Both phases drive a mix of CUDA graph launches (--graph-rate): half the
++# launches fan one correlation ID out into many kernel activity records with a
++# nonzero graphId. PC sampling holds kernel activity off, so the graph checks
++# use a second phase without PC sampling: those graph kernels must be profiled
++# (emitted) rather than filtered, and the driver cuGraphLaunch cbid must be
++# subscribed.
+ #
+ # Prerequisites:
+ #   make local bpf-test
+@@ -33,9 +34,6 @@ LIB="$BUILD_DIR/lib/libparcagpucupti.so"
+ TEST_BIN="$BUILD_DIR/bin/test_cupti_prof"
+ BPF="$ROOT/test/bpf/activity_parser"
+ CUBIN="$ROOT/test/pc_sample_toy.cubin"
+-BPF_LOG="$WORK/bpf.log"
+-TEST_LOG="$WORK/test.log"
+-SEM_LOG="$WORK/sem.log"
+ VERBOSE=""
+ 
+ for arg in "$@"; do
+@@ -79,71 +77,84 @@ trap cleanup EXIT
+ # needs the probe's semaphore to rise, which it doesn't when another
+ # consumer (a parca-agent on the host) already holds it at 1; the refresh
+ # replays them regardless.
+-echo "=== Starting test_cupti_prof (mock, graph-rate=25 of launch-rate=50) ==="
+-LD_LIBRARY_PATH="$BUILD_DIR/lib:${LD_LIBRARY_PATH:-}" \
+-  PARCAGPU_DEBUG=1 \
+-  PARCAGPU_PC_SAMPLING_RATE=10000 \
+-  PARCAGPU_METADATA_REFRESH_MS=1000 \
+-  MOCK_CUBIN_PATH="$CUBIN" \
+-  "$TEST_BIN" "$LIB" --launch-rate=50 --graph-rate=25 --duration=15 > "$TEST_LOG" 2>&1 &
+-TEST_PID=$!
+-echo "test_cupti_prof PID: $TEST_PID"
+-
+-# Wait for library to be loaded into the process.
+-while kill -0 "$TEST_PID" 2>/dev/null &&
+-      ! grep -q libparcagpucupti "/proc/$TEST_PID/maps" 2>/dev/null; do
+-  sleep 0.1
+-done
++# run_workload <name> <seconds> [VAR=value ...]: runs the mock workload with
++# those variables under the semaphore bumper and the BPF parser, and leaves
++# its logs in TEST_LOG, BPF_LOG and SEM_LOG.
++run_workload() {
++  local name="$1" duration="$2"; shift 2
++  TEST_LOG="$WORK/$name-test.log"
++  BPF_LOG="$WORK/$name-bpf.log"
++  SEM_LOG="$WORK/$name-sem.log"
++  echo "=== Phase $name: test_cupti_prof (mock, graph-rate=25 of launch-rate=50) ==="
++  env LD_LIBRARY_PATH="$BUILD_DIR/lib:${LD_LIBRARY_PATH:-}" \
++    PARCAGPU_DEBUG=1 \
++    MOCK_CUBIN_PATH="$CUBIN" \
++    "$@" \
++    "$TEST_BIN" "$LIB" --launch-rate=50 --graph-rate=25 --duration="$duration" > "$TEST_LOG" 2>&1 &
++  TEST_PID=$!
++  echo "test_cupti_prof PID: $TEST_PID"
++
++  # Wait for library to be loaded into the process.
++  while kill -0 "$TEST_PID" 2>/dev/null &&
++        ! grep -q libparcagpucupti "/proc/$TEST_PID/maps" 2>/dev/null; do
++    sleep 0.1
++  done
++
++  if ! kill -0 "$TEST_PID" 2>/dev/null; then
++    echo "error: test_cupti_prof exited before library loaded" >&2
++    cat "$TEST_LOG" >&2
++    exit 1
++  fi
+ 
+-if ! kill -0 "$TEST_PID" 2>/dev/null; then
+-  echo "error: test_cupti_prof exited before library loaded" >&2
+-  cat "$TEST_LOG" >&2
+-  exit 1
+-fi
++  # The activity_parser does NOT attach the cuda_correlation probe, but
++  # parcagpu's allocBuffer + callback path are gated on its USDT semaphore
++  # (PARCAGPU_CUDA_CORRELATION_ENABLED). In production parca-agent attaches it;
++  # here we bump that semaphore with bpftrace so the activity path is live.
++  echo "=== Bumping cuda_correlation semaphore via bpftrace ==="
++  bpftrace -p "$TEST_PID" -e "usdt:$LIB:parcagpu:cuda_correlation { @n = count(); }
++    usdt:$LIB:parcagpu:cuda_correlation /(int32)arg1 == -514 || (int32)arg1 == -515/ { @driver_graph = count(); }" \
++    > "$SEM_LOG" 2>&1 &
++  SEM_PID=$!
++  sleep 2  # let bpftrace attach + set the semaphore before launches ramp
++
++  # --- Attach BPF parser ---
++  echo "=== Starting BPF activity parser ==="
++  "$BPF" -pid "$TEST_PID" -lib "$LIB" $VERBOSE > "$BPF_LOG" 2>&1 &
++  BPF_PID=$!
++  echo "activity_parser PID: $BPF_PID"
++
++  # --- Wait for workload to finish ---
++  wait "$TEST_PID" 2>/dev/null || true
++  TEST_PID=""
++  sleep 2
++
++  # --- Stop BPF parser + semaphore bumper ---
++  kill "$BPF_PID" 2>/dev/null || true
++  wait "$BPF_PID" 2>/dev/null || true
++  BPF_PID=""
++  kill "$SEM_PID" 2>/dev/null || true
++  wait "$SEM_PID" 2>/dev/null || true
++  SEM_PID=""
++
++  # --- Results ---
++  echo
++  echo "=== Mock test output (parcagpu debug) ==="
++  cat "$TEST_LOG"
++  echo
++  echo "=== BPF parser output ==="
++  cat "$BPF_LOG"
++  echo
++  echo "=== bpftrace cuda_correlation hit count ==="
++  grep -E "@n:" "$SEM_LOG" || tail -3 "$SEM_LOG" || true
++  echo "=== graph map insert count (parcagpu debug) ==="
++  grep -c "into graph map" "$TEST_LOG" || true
++  echo
++}
+ 
+-# The activity_parser does NOT attach the cuda_correlation probe, but
+-# parcagpu's allocBuffer + callback path are gated on its USDT semaphore
+-# (PARCAGPU_CUDA_CORRELATION_ENABLED). In production parca-agent attaches it;
+-# here we bump that semaphore with bpftrace so the activity path is live.
+-echo "=== Bumping cuda_correlation semaphore via bpftrace ==="
+-bpftrace -p "$TEST_PID" -e "usdt:$LIB:parcagpu:cuda_correlation { @n = count(); }
+-  usdt:$LIB:parcagpu:cuda_correlation /(int32)arg1 == -514 || (int32)arg1 == -515/ { @driver_graph = count(); }" \
+-  > "$SEM_LOG" 2>&1 &
+-SEM_PID=$!
+-sleep 2  # let bpftrace attach + set the semaphore before launches ramp
+-
+-# --- Attach BPF parser ---
+-echo "=== Starting BPF activity parser ==="
+-"$BPF" -pid "$TEST_PID" -lib "$LIB" $VERBOSE > "$BPF_LOG" 2>&1 &
+-BPF_PID=$!
+-echo "activity_parser PID: $BPF_PID"
+-
+-# --- Wait for workload to finish ---
+-wait "$TEST_PID" 2>/dev/null || true
+-TEST_PID=""
+-sleep 2
+-
+-# --- Stop BPF parser + semaphore bumper ---
+-kill "$BPF_PID" 2>/dev/null || true
+-wait "$BPF_PID" 2>/dev/null || true
+-BPF_PID=""
+-kill "$SEM_PID" 2>/dev/null || true
+-wait "$SEM_PID" 2>/dev/null || true
+-SEM_PID=""
+-
+-# --- Results ---
+-echo
+-echo "=== Mock test output (parcagpu debug) ==="
+-cat "$TEST_LOG"
+-echo
+-echo "=== BPF parser output ==="
+-cat "$BPF_LOG"
+-echo
+-echo "=== bpftrace cuda_correlation hit count ==="
+-grep -E "@n:" "$SEM_LOG" || tail -3 "$SEM_LOG" || true
+-echo "=== graph map insert count (parcagpu debug) ==="
+-grep -c "into graph map" "$TEST_LOG" || true
+-echo
++run_workload pc 15 PARCAGPU_PC_SAMPLING_RATE=10000 PARCAGPU_METADATA_REFRESH_MS=1000
++PC_TEST_LOG="$TEST_LOG"
++PC_BPF_LOG="$BPF_LOG"
++run_workload graph 8
+ 
+ # --- Checks ---
+ PASS=true
+@@ -165,18 +176,18 @@ check_expr() {
+ }
+ 
+ # PC sampling + cubin + source correlation (no GPU).
+-check "PC sampling initialized" "PC sampling initialized" "$TEST_LOG"
+-check "real cubin loaded (mock)" "Loaded cubin.*pc_sample_toy" "$TEST_LOG"
+-check "modules loaded (parcagpu)" "Module 0x.*loaded" "$TEST_LOG"
+-check "source correlation: shmem_bounce" "func=_Z12shmem_bounce.*pc_sample_toy.cu" "$TEST_LOG"
+-check "source correlation: hash_churn"  "func=_Z10hash_churn.*pc_sample_toy.cu"  "$TEST_LOG"
+-check "source correlation: trig_storm"  "func=_Z10trig_storm.*pc_sample_toy.cu"  "$TEST_LOG"
+-check "stall reason map received" "\[ 0\] smsp__pcsamp" "$BPF_LOG"
+-check "PC samples contain stall reasons" "smsp__pcsamp" "$BPF_LOG"
+-check "cubins loaded (bpf)" "\[CUBIN\].*loaded" "$BPF_LOG"
+-check "PC sample events received" "pc_samples=[1-9]" "$BPF_LOG"
+-
+-# Graph-launch profiling.
++check "PC sampling initialized" "PC sampling initialized" "$PC_TEST_LOG"
++check "real cubin loaded (mock)" "Loaded cubin.*pc_sample_toy" "$PC_TEST_LOG"
++check "modules loaded (parcagpu)" "Module 0x.*loaded" "$PC_TEST_LOG"
++check "source correlation: shmem_bounce" "func=_Z12shmem_bounce.*pc_sample_toy.cu" "$PC_TEST_LOG"
++check "source correlation: hash_churn"  "func=_Z10hash_churn.*pc_sample_toy.cu"  "$PC_TEST_LOG"
++check "source correlation: trig_storm"  "func=_Z10trig_storm.*pc_sample_toy.cu"  "$PC_TEST_LOG"
++check "stall reason map received" "\[ 0\] smsp__pcsamp" "$PC_BPF_LOG"
++check "PC samples contain stall reasons" "smsp__pcsamp" "$PC_BPF_LOG"
++check "cubins loaded (bpf)" "\[CUBIN\].*loaded" "$PC_BPF_LOG"
++check "PC sample events received" "pc_samples=[1-9]" "$PC_BPF_LOG"
++
++# Graph-launch profiling, from the phase without PC sampling.
+ GRAPH_INSERTS=$(grep -c "into graph map" "$TEST_LOG" || true)
+ # Authoritative signal: graph kernel activities that PASSED the correlation
+ # filter and were emitted (PARCAGPU_KERNEL_EXECUTED + activity_batch). The BPF
+diff --git a/test/test_cupti_prof.c b/test/test_cupti_prof.c
+index 532a8cf..24b3d8b 100644
+--- a/test/test_cupti_prof.c
++++ b/test/test_cupti_prof.c
+@@ -32,6 +32,7 @@ typedef struct {
+   uint64_t duration;        // Run for N seconds (default: 5)
+   bool stress;              // Stress mode: no sleeps, fire as fast as possible
+   int sync_us;              // Per-iteration stream sync blocking time (0 = off)
++  bool no_activities;       // No kernel records for any launch
+ } TestConfig;
+ 
+ void print_usage(const char *prog) {
+@@ -72,6 +73,9 @@ void print_usage(const char *prog) {
+       "  --sync-us=N           After each launch iteration, block N us in a\n");
+   fprintf(stderr, "                        stream sync (alternating "
+                   "runtime/driver; default: 0)\n");
++  fprintf(stderr, "  --no-activities       Generate no kernel records, as "
++                  "CUPTI with kernel\n"
++                  "                        activity off\n");
+   fprintf(stderr, "  --help, -h            Show this help message\n");
+   fprintf(stderr, "\nExamples:\n");
+   fprintf(stderr, "  # Simple test (backward compatible)\n");
+@@ -124,7 +128,8 @@ TestConfig parse_args(int argc, char **argv, const char **lib_path) {
+                        .kernel_names = NULL,
+                        .duration = 5,
+                        .stress = false,
+-                       .sync_us = 0};
++                       .sync_us = 0,
++                       .no_activities = false};
+ 
+   // Check for help first (can be first arg)
+   for (int i = 1; i < argc; i++) {
+@@ -157,6 +162,8 @@ TestConfig parse_args(int argc, char **argv, const char **lib_path) {
+       config.stress = true;
+     } else if (strncmp(argv[i], "--sync-us=", 10) == 0) {
+       config.sync_us = atoi(argv[i] + 10);
++    } else if (strcmp(argv[i], "--no-activities") == 0) {
++      config.no_activities = true;
+     } else {
+       fprintf(stderr, "Unknown option: %s\n", argv[i]);
+       print_usage(argv[0]);
+@@ -736,7 +743,7 @@ void *worker_thread(void *arg) {
+       // For graph launches, simulate dropped activities (every 100th graph
+       // launch) This tests the fallback cleanup logic for entries that never
+       // see kernels
+-      bool should_generate_activities = true;
++      bool should_generate_activities = !args->config->no_activities;
+       if (is_graph) {
+         uint32_t graph_count = atomic_fetch_add(&graph_launch_counter, 1);
+         if ((graph_count % 100) == 0) {
+@@ -762,10 +769,11 @@ void *worker_thread(void *arg) {
+         if (is_runtime) {
+           simulate_runtime_kernel_launch(
+               correlationId, CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000,
+-              true);
++              !args->config->no_activities);
+         } else {
+-          simulate_driver_kernel_launch(
+-              correlationId, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel, true);
++          simulate_driver_kernel_launch(correlationId,
++                                        CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel,
++                                        !args->config->no_activities);
+         }
+       }
+     }
 diff --git a/test/test_kernel_activity.cpp b/test/test_kernel_activity.cpp
 new file mode 100644
 index 0000000..c2e1ea3
@@ -1210,3 +1623,6 @@ index 0000000..c2e1ea3
 +  std::printf("PASS\n");
 +  return 0;
 +}
+-- 
+2.53.0
+

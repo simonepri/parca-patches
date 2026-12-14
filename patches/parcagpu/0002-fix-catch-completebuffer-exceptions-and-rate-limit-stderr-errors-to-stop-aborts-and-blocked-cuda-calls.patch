@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:41:10 +0000
+Subject: [PATCH] fix: catch completeBuffer exceptions and rate-limit stderr
+ error lines
+
+completeBuffer runs on CUPTI's worker thread with no try/catch. It updates
+the kernel_stats table and builds vectors to emit it, so a bad_alloc there
+unwinds into CUPTI, which was not built with C++ exceptions, and the process
+terminates. The API callback, InitializeInjection and the NVTX handlers
+already catch at their boundary; this one did not.
+
+Wrap the buffer processing in a catch-all that logs a warning, skips the
+rest of the buffer and still frees it.
+
+Every error-level record is printed to stderr with no limit. The API
+callback's catch-all logs at error level, so a call that throws on every
+CUDA call prints a line per call and, with stderr on a full pipe, blocks
+the application thread inside the callback.
+
+Print at most 10 error lines a second to stderr, followed by a count of
+the lines dropped. Records still reach the log probe and the replay ring
+as before; PARCAGPU_DEBUG still prints everything.
+---
+ CMakeLists.txt           | 20 +++++++++
+ src/cupti.cpp            | 20 +++++++--
+ src/log.cpp              | 23 +++++++++-
+ src/log.h                |  3 +-
+ test/test_log_stderr.cpp | 94 ++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 155 insertions(+), 5 deletions(-)
+ create mode 100644 test/test_log_stderr.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 756d7cc..e31176c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -292,6 +292,24 @@ if(BUILD_TESTS)
+         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+     )
+ 
++    # Links log.cpp alone, with the USDT probe object it fires.
++    add_executable(test_log_stderr
++        test/test_log_stderr.cpp
++        src/log.cpp
++        src/version.cpp
++    )
++    add_dependencies(test_log_stderr probes_generated parcagpu_version)
++    target_include_directories(test_log_stderr PRIVATE
++        ${CMAKE_CURRENT_SOURCE_DIR}/src
++    )
++    target_link_libraries(test_log_stderr
++        ${CMAKE_CURRENT_BINARY_DIR}/probes.o
++        pthread
++    )
++    set_target_properties(test_log_stderr PROPERTIES
++        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
++    )
++
+     add_executable(test_nvtx
+         test/test_nvtx.c
+     )
+@@ -390,6 +408,8 @@ if(BUILD_TESTS)
+         COMMAND ${PARCAGPU_TEST_BIN}/test_callback_name)
+     parcagpu_test(graph-map-expiry LABELS unit
+         COMMAND ${PARCAGPU_TEST_BIN}/test_graph_map_expiry)
++    parcagpu_test(log-stderr LABELS unit
++        COMMAND ${PARCAGPU_TEST_BIN}/test_log_stderr)
+     parcagpu_test(nvtx LABELS unit
+         ENV PARCAGPU_TEST_LIB=${PARCAGPU_TEST_LIB}
+         COMMAND ${PARCAGPU_TEST_BIN}/test_nvtx)
+diff --git a/src/cupti.cpp b/src/cupti.cpp
+index 1cc0d9c..15400d8 100644
+--- a/src/cupti.cpp
++++ b/src/cupti.cpp
+@@ -1276,8 +1276,25 @@ private:
+                *buffer, *bufferSize);
+   }
+ 
++  // Runs on CUPTI's worker thread (or a flushing thread), from frames not
++  // built with C++ EH: a throw out of here, such as bad_alloc from the
++  // kernel_stats table, would terminate the process.
+   static void completeBuffer(CUcontext ctx, uint32_t streamId, uint8_t *buffer,
+                              size_t size, size_t validSize) {
++    try {
++      processBuffer(ctx, streamId, buffer, validSize);
++    } catch (const std::exception &e) {
++      PLOG_WARN(0, kLogComponent, "activity buffer: caught %s; rest skipped",
++                e.what());
++    } catch (...) {
++      PLOG_WARN(0, kLogComponent,
++                "activity buffer: caught an unknown exception; rest skipped");
++    }
++    std::free(buffer);
++  }
++
++  static void processBuffer(CUcontext ctx, uint32_t streamId, uint8_t *buffer,
++                            size_t validSize) {
+     CUpti_Activity *record = nullptr;
+     int recordCount = 0;
+     int filteredCount = 0;
+@@ -1397,9 +1414,6 @@ private:
+     CuptiProfiler::instance().outstandingEvents = 0;
+ 
+     reportDroppedRecords(ctx, streamId);
+-
+-    // Free the buffer (Proton's pattern)
+-    std::free(buffer);
+   }
+ 
+   // CUPTI drops activity records when it has no buffer to put them in.
+diff --git a/src/log.cpp b/src/log.cpp
+index 1ae7724..f2f2591 100644
+--- a/src/log.cpp
++++ b/src/log.cpp
+@@ -208,6 +208,27 @@ void copyStr(char *dst, size_t cap, const char *src) {
+   dst[n] = '\0';
+ }
+ 
++// Errors go to stderr whatever the configuration; one raised on every CUDA
++// call must not flood it, or stall the caller on a full pipe. At most
++// kStderrErrorsPerSec a second, then one line saying how many were dropped.
++constexpr uint64_t kStderrErrorsPerSec = 10;
++
++bool stderrErrorAllowed() {
++  static std::atomic<uint64_t> second{0}, count{0}, dropped{0};
++  const uint64_t now = monotonicNs() / 1000000000ULL;
++  uint64_t prev = second.load(std::memory_order_relaxed);
++  if (now != prev && second.compare_exchange_strong(prev, now)) {
++    count.store(0, std::memory_order_relaxed);
++    if (uint64_t d = dropped.exchange(0, std::memory_order_relaxed))
++      fprintf(stderr, "[PARCAGPU] ERROR log: %lu error lines not printed\n",
++              (unsigned long)d);
++  }
++  if (count.fetch_add(1, std::memory_order_relaxed) < kStderrErrorsPerSec)
++    return true;
++  dropped.fetch_add(1, std::memory_order_relaxed);
++  return false;
++}
++
+ void printStderr(const Record &r) {
+   fprintf(stderr, "[%lu.%09lu] [PARCAGPU] %s %s: %s\n",
+           (unsigned long)(r.timeNs / 1000000000ULL),
+@@ -276,7 +297,7 @@ void write(Level level, int32_t code, const char *component, const char *fmt,
+     r.message[n - 1] = '\0';
+ 
+   const Config &c = config();
+-  if (c.stderrAll || level >= kError)
++  if (c.stderrAll || (level >= kError && stderrErrorAllowed()))
+     printStderr(r);
+   if (level == kTrace)
+     return;
+diff --git a/src/log.h b/src/log.h
+index f247742..8b56b14 100644
+--- a/src/log.h
++++ b/src/log.h
+@@ -14,7 +14,8 @@
+ //    parcagpu, usually before an agent has attached to the new process; without
+ //    the replay it would never see them. Replayed records keep their time, so a
+ //    consumer that sees one twice can drop it by (pid, time_ns).
+-//  - stderr: everything with PARCAGPU_DEBUG set, else errors only.
++//  - stderr: everything with PARCAGPU_DEBUG set, else errors only, at most
++//    10 a second followed by a count of the lines dropped.
+ //
+ // The first record a process writes is preceded by a build record: info,
+ // component "build", message buildInfo() (version.h), e.g.
+diff --git a/test/test_log_stderr.cpp b/test/test_log_stderr.cpp
+new file mode 100644
+index 0000000..1721d73
+--- /dev/null
++++ b/test/test_log_stderr.cpp
+@@ -0,0 +1,94 @@
++// Copyright 2026 The Parca Authors
++// SPDX-License-Identifier: Apache-2.0
++//
++// Unit test for log.cpp: without PARCAGPU_DEBUG, error records reach stderr
++// at most 10 a second, followed by a count of the lines dropped. No GPU
++// needed.
++
++#include "log.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <time.h>
++#include <unistd.h>
++
++namespace parcagpu {
++// log.cpp fires the older error probe through pc_sampling.cpp, which this
++// test doesn't link.
++void fireError(int32_t, const char *, const char *) {}
++} // namespace parcagpu
++
++static int failures = 0;
++
++#define CHECK(cond)                                                            \
++  do {                                                                         \
++    if (!(cond)) {                                                             \
++      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
++      failures++;                                                              \
++    }                                                                          \
++  } while (0)
++
++static uint64_t nowNs() {
++  struct timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++
++// Sleeps until just after the next whole second of CLOCK_MONOTONIC, so a
++// burst of writes falls within one second.
++static void waitForNextSecond() {
++  const uint64_t ns = nowNs();
++  const uint64_t left = 1000000000ULL - ns % 1000000000ULL + 1000000ULL;
++  struct timespec ts = {(time_t)(left / 1000000000ULL),
++                        (long)(left % 1000000000ULL)};
++  nanosleep(&ts, nullptr);
++}
++
++static int count(const std::string &s, const char *needle) {
++  int n = 0;
++  for (size_t p = s.find(needle); p != std::string::npos;
++       p = s.find(needle, p + 1))
++    n++;
++  return n;
++}
++
++int main() {
++  unsetenv("PARCAGPU_DEBUG");
++  FILE *out = tmpfile();
++  if (out == nullptr) {
++    perror("tmpfile");
++    return 1;
++  }
++  const int saved = dup(STDERR_FILENO);
++  dup2(fileno(out), STDERR_FILENO);
++
++  waitForNextSecond();
++  for (int i = 0; i < 100; i++)
++    PLOG_ERROR(0, "test", "burst error %d", i);
++  waitForNextSecond();
++  PLOG_ERROR(0, "test", "after the burst");
++  PLOG_WARN(0, "test", "a warning");
++
++  fflush(stderr);
++  dup2(saved, STDERR_FILENO);
++  std::string text;
++  char buf[4096];
++  rewind(out);
++  for (size_t n; (n = fread(buf, 1, sizeof buf, out)) > 0;)
++    text.append(buf, n);
++
++  CHECK(count(text, "burst error") == 10);
++  CHECK(text.find("90 error lines not printed") != std::string::npos);
++  CHECK(count(text, "after the burst") == 1);
++  CHECK(count(text, "a warning") == 0);
++
++  if (failures) {
++    fprintf(stderr, "stderr was:\n%s", text.c_str());
++    fprintf(stderr, "%d failure(s)\n", failures);
++    return 1;
++  }
++  printf("ok\n");
++  return 0;
++}
+-- 
+2.53.0
+

@@ -1,8 +1,8 @@
-From 8871a42a8d9f060acea6a27402017e25c8101e44 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Thu, 10 Dec 2026 18:46:46 +0000
-Subject: [PATCH 14/16] fix: set NVTX_INJECTION64_PATH at cuInit only where
- setenv is thread-safe
+Date: Mon, 14 Dec 2026 00:18:41 +0000
+Subject: [PATCH] fix: set NVTX_INJECTION64_PATH at cuInit only where setenv is
+ thread-safe
 
 parcagpu adds NVTX_INJECTION64_PATH to the environment inside cuInit.
 When that grows the environ array, glibc before 2.41 reallocates it and
@@ -18,10 +18,31 @@ skip it and log that the launcher should set NVTX_INJECTION64_PATH, as
 the README already recommends. A value that is already set is left alone
 without calling setenv at all.
 ---
+ README.md              |  9 +++++----
  src/nvtx_collector.cpp | 37 +++++++++++++++++++++++++++++++++----
  test/test_nvtx.c       | 13 +++++++++++--
- 2 files changed, 44 insertions(+), 6 deletions(-)
+ 3 files changed, 49 insertions(+), 10 deletions(-)
 
+diff --git a/README.md b/README.md
+index a8d6a5d..c4182a6 100644
+--- a/README.md
++++ b/README.md
+@@ -18,10 +18,11 @@ records ranges and marks from torch.cuda.nvtx, the Python `nvtx` package,
+ TensorRT-LLM, cuDNN and others, while a consumer is attached to
+ `nvtx_event_batch`. Each NVTX client loads its injection on its first NVTX call,
+ often at import time before CUDA initializes, and a client that finds none stays
+-a no-op. So set `NVTX_INJECTION64_PATH` in the launcher. parcagpu sets it at
+-`cuInit` if unset, which only covers clients that haven't called NVTX yet. The
+-slot holds one library, so this can't be combined with Nsight Systems' NVTX
+-capture.
++a no-op. So set `NVTX_INJECTION64_PATH` in the launcher. On glibc 2.41 and
++later parcagpu sets it at `cuInit` if unset, which only covers clients that
++haven't called NVTX yet; older glibc frees the environment under threads
++reading it when a variable is added, so there it is left unset. The slot holds
++one library, so this can't be combined with Nsight Systems' NVTX capture.
+ 
+ ### Bundled CUPTI
+ 
 diff --git a/src/nvtx_collector.cpp b/src/nvtx_collector.cpp
 index c93e7d8..664c171 100644
 --- a/src/nvtx_collector.cpp
