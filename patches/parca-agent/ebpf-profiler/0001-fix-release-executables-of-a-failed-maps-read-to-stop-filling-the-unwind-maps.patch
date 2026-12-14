@@ -1,6 +1,6 @@
-From c96017e9b59f87bf2e0b8ae6c5b036b390ee0097 Mon Sep 17 00:00:00 2001
-From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Sat, 12 Dec 2026 06:57:34 +0000
+From 453cc77304cb64c1799988e7684bbee28d47f7b5 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 15:00:59 +0000
 Subject: [PATCH] fix: release executables of a failed maps read to stop
  filling the unwind maps
 
@@ -16,17 +16,21 @@ probe setup.
 
 Drop the references for the new mappings of a read that is discarded.
 ---
- processmanager/mappingrelease_test.go | 136 ++++++++++++++++++++++++++
- processmanager/processinfo.go         |   9 ++
- 2 files changed, 145 insertions(+)
+ processmanager/mappingrelease_test.go | 113 ++++++++++++++++++++++++++
+ processmanager/processinfo.go         |  17 ++--
+ processmanager/processinfo_test.go    |  13 ++-
+ 3 files changed, 136 insertions(+), 7 deletions(-)
  create mode 100644 processmanager/mappingrelease_test.go
 
 diff --git a/processmanager/mappingrelease_test.go b/processmanager/mappingrelease_test.go
 new file mode 100644
-index 00000000..acf239d4
+index 00000000..407ef926
 --- /dev/null
 +++ b/processmanager/mappingrelease_test.go
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,113 @@
++// Copyright The OpenTelemetry Authors
++// SPDX-License-Identifier: Apache-2.0
++
 +package processmanager
 +
 +import (
@@ -39,40 +43,14 @@ index 00000000..acf239d4
 +
 +	"github.com/stretchr/testify/require"
 +
-+	"go.opentelemetry.io/ebpf-profiler/host"
 +	"go.opentelemetry.io/ebpf-profiler/interpreter/interpreterconfig"
 +	"go.opentelemetry.io/ebpf-profiler/libpf"
 +	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 +	"go.opentelemetry.io/ebpf-profiler/nativeunwind"
 +	sdtypes "go.opentelemetry.io/ebpf-profiler/nativeunwind/stackdeltatypes"
-+	pmebpf "go.opentelemetry.io/ebpf-profiler/processmanager/ebpfapi"
 +	"go.opentelemetry.io/ebpf-profiler/process"
 +	"go.opentelemetry.io/ebpf-profiler/times"
 +)
-+
-+// pageCountingEbpfHandler counts the stack delta pages currently in the eBPF map.
-+type pageCountingEbpfHandler struct {
-+	testEbpfHandler
-+	pages int
-+}
-+
-+func (h *pageCountingEbpfHandler) UpdateExeIDToStackDeltas(
-+	host.FileID, []pmebpf.StackDeltaEBPF,
-+) (uint16, error) {
-+	return 1, nil
-+}
-+
-+func (h *pageCountingEbpfHandler) UpdateStackDeltaPages(_ host.FileID, numDeltasPerPage []uint16,
-+	_ uint16, _ uint64,
-+) error {
-+	h.pages += len(numDeltasPerPage)
-+	return nil
-+}
-+
-+func (h *pageCountingEbpfHandler) DeleteStackDeltaPage(host.FileID, uint64) error {
-+	h.pages--
-+	return nil
-+}
 +
 +// oneBlockDeltaProvider returns the same stack deltas for every file.
 +type oneBlockDeltaProvider struct{}
@@ -127,7 +105,7 @@ index 00000000..acf239d4
 +		"main thread exited, other thread unreadable": process.ErrNoMappings,
 +	} {
 +		t.Run(name, func(t *testing.T) {
-+			ebpf := &pageCountingEbpfHandler{}
++			ebpf := &testEbpfHandler{}
 +			pm, err := New(t.Context(), Config{
 +				InterpretersConfig:    interpreterconfig.NoInterpreters(),
 +				MonitorInterval:       time.Hour,
@@ -153,36 +131,87 @@ index 00000000..acf239d4
 +				elfPath: elfPath,
 +				iterErr: iterErr,
 +			})
-+			require.Equal(t, 1, ebpf.pages, "the mapping's stack deltas were not loaded")
++			require.Equal(t, 1, ebpf.stackDeltaPages, "the mapping's stack deltas were not loaded")
 +
 +			pm.processPIDExit(123)
 +			pm.ProcessedUntil(times.GetKTime())
 +			require.NoError(t, pm.eim.CleanupUnused(0))
-+			require.Zero(t, ebpf.pages,
++			require.Zero(t, ebpf.stackDeltaPages,
 +				"stack delta pages of a mapping from a failed read stay in the eBPF map")
 +		})
 +	}
 +}
 diff --git a/processmanager/processinfo.go b/processmanager/processinfo.go
-index 0ae058a6..407ba4e3 100644
+index 0ae058a6..15efdeea 100644
 --- a/processmanager/processinfo.go
 +++ b/processmanager/processinfo.go
-@@ -751,6 +751,15 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+@@ -751,13 +751,20 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
  	elapsed := time.Since(start)
  	pm.mappingStats.numProcParseErrors.Add(numParseErrors)
  
-+	if err != nil && !errors.Is(err, process.ErrCallbackStopped) {
-+		// newFrameMapping took a reference on the executable of each new mapping,
-+		// but the branches below discard this read, so nothing would ever drop
-+		// those references and the executables would stay in the eBPF maps.
-+		for _, m := range mpAdd {
-+			pm.eim.DecRef(host.FileIDFromLibpf(m.FrameMapping.Value().File.Value().FileID))
-+		}
++	if errors.Is(err, process.ErrCallbackStopped) {
++		// Defensive: the current callback does not stop early, but the
++		// IterateMappings contract allows it. Treat as non-fatal and
++		// continue with whatever mappings were collected so far.
++		err = nil
 +	}
 +
  	if err != nil {
++		// newFrameMapping took a reference on the executable of each new mapping.
++		// The branches below discard this read, so nothing else would drop them.
++		for _, m := range mpAdd {
++			pm.eim.DecRef(host.FileIDFromLibpf(m.FrameMapping.Value().File.Value().FileID))
++		}
  		switch {
- 		case errors.Is(err, process.ErrCallbackStopped):
+-		case errors.Is(err, process.ErrCallbackStopped):
+-			// Defensive: the current callback does not stop early, but the
+-			// IterateMappings contract allows it. Treat as non-fatal and
+-			// continue with whatever mappings were collected so far.
+-			err = nil
+ 		case os.IsPermission(err):
+ 			// Ignore the synchronization completely in case of permission
+ 			// error. This implies the process is still alive, but we cannot
+diff --git a/processmanager/processinfo_test.go b/processmanager/processinfo_test.go
+index f80a8935..323e6adf 100644
+--- a/processmanager/processinfo_test.go
++++ b/processmanager/processinfo_test.go
+@@ -71,6 +71,10 @@ type testEbpfHandler struct {
+ 	// interface (AttachUSDTProbes, UpdateProgArray, ...) that this double does
+ 	// not exercise. Methods defined below override it.
+ 	interpreter.EbpfHandlerStubs
++
++	// stackDeltaPages counts the stack delta pages currently in the eBPF maps.
++	stackDeltaPages int
++
+ 	pidPageMappingInfoUpdates []struct {
+ 		pid    libpf.PID
+ 		prefix lpm.Prefix
+@@ -110,18 +114,23 @@ func (h *testEbpfHandler) UpdateUnwindInfo(uint16, sdtypes.UnwindInfo) error {
+ func (h *testEbpfHandler) UpdateExeIDToStackDeltas(
+ 	host.FileID, []pmebpf.StackDeltaEBPF,
+ ) (uint16, error) {
+-	return 0, nil
++	// A zero map ID means no stack deltas were loaded, so the manager would never unload them.
++	return 1, nil
+ }
+ 
+ func (h *testEbpfHandler) DeleteExeIDToStackDeltas(host.FileID, uint16) error {
+ 	return nil
+ }
+ 
+-func (h *testEbpfHandler) UpdateStackDeltaPages(host.FileID, []uint16, uint16, uint64) error {
++func (h *testEbpfHandler) UpdateStackDeltaPages(_ host.FileID, numDeltasPerPage []uint16,
++	_ uint16, _ uint64,
++) error {
++	h.stackDeltaPages += len(numDeltasPerPage)
+ 	return nil
+ }
+ 
+ func (h *testEbpfHandler) DeleteStackDeltaPage(host.FileID, uint64) error {
++	h.stackDeltaPages--
+ 	return nil
+ }
+ 
 -- 
 2.53.0
 
