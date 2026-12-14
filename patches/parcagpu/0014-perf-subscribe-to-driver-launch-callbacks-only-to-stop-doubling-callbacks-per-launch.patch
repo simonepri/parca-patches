@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:34:56 +0000
+Subject: [PATCH] perf: subscribe to driver launch callbacks only
+
+Every runtime API launch (cudaLaunchKernel and friends, which PyTorch
+uses) ran four CUPTI callbacks: runtime ENTER and EXIT, then ENTER and
+EXIT of the driver launch it makes. The runtime pair added nothing the
+driver pair lacks: the driver launch carries the same correlation ID, and
+the runtime EXIT only reported the launch under a positive cbid that the
+driver EXIT would otherwise have reported under a negative one. Each
+callback costs CUPTI's dispatch plus parcagpu's handler.
+
+Enable only the driver launch cbids. The driver EXIT reports every launch,
+with a negative cbid, which the agent already handles (it only uses the
+cbid to tell graph launches apart). NVTX events keep the latest launch's
+correlation ID, now taken at the driver launch's ENTER. Runtime cbids are
+still enabled for blocking calls when the agent asks for them.
+---
+ README.md              |   5 +-
+ src/cupti.cpp          | 101 ++++++++++-------------------------------
+ src/nvtx_collector.cpp |   2 +-
+ src/nvtx_collector.h   |   6 +--
+ test/test-pc-mock.sh   |   5 +-
+ 5 files changed, 35 insertions(+), 84 deletions(-)
+
+diff --git a/README.md b/README.md
+index 1604e12..359aa20 100644
+--- a/README.md
++++ b/README.md
+@@ -137,8 +137,9 @@ no agent, or once the agent's lease expires, parcagpu runs on its environment.
+ ## USDT probes
+ 
+ Defined in `src/probes.d`, provider `parcagpu`. `cbid` is signed: negative for
+-the driver API, positive for the runtime API. Timestamps are
+-`CLOCK_MONOTONIC` ns.
++the driver API, positive for the runtime API. `cuda_correlation` reports the
++driver launch, also under a runtime launch, so its cbid is negative.
++Timestamps are `CLOCK_MONOTONIC` ns.
+ 
+ | Probe | Arguments | Description |
+ |---|---|---|
+diff --git a/src/cupti.cpp b/src/cupti.cpp
+index 57892ae..b82900c 100644
+--- a/src/cupti.cpp
++++ b/src/cupti.cpp
+@@ -107,18 +107,10 @@ static uint64_t launchedGraphExec(CUpti_CallbackDomain domain,
+ }
+ static std::atomic<uint32_t> g_bufferCycle{0};
+ 
+-// Thread-local tracking: store correlation ID from runtime ENTER
+-// so we can skip driver EXIT probe when it matches (driver calls happen under
+-// runtime calls)
+-thread_local uint32_t runtimeEnterCorrelationId = 0;
+-
+-// The name of the driver launch made under the runtime call in progress (its
+-// correlation ID), for the runtime call to report: CUPTI's symbolName is
+-// unreliable in runtime callbacks (callbackName). The driver's kernel name
+-// lives as long as the kernel's module, which is still loaded when the runtime
+-// call returns.
+-thread_local const char *driverLaunchName = nullptr;
+-thread_local uint32_t driverLaunchCorrelationId = 0;
++// The correlation ID of this thread's latest kernel or graph launch, set at
++// its driver ENTER. A runtime launch shares it with the driver launch it
++// makes, so NVTX events can join against the kernel_executed probe stream.
++thread_local uint32_t launchCorrelationId = 0;
+ 
+ // A resource MODULE_LOADED callback can run inside cuModuleLoad. CUPTI's
+ // resource record has no filename, so carry that optional hint across the
+@@ -139,7 +131,7 @@ static const char *currentModuleLoadPath() {
+   return moduleLoadPaths[d - 1];
+ }
+ 
+-uint32_t currentRuntimeCorrelationId() { return runtimeEnterCorrelationId; }
++uint32_t currentLaunchCorrelationId() { return launchCorrelationId; }
+ 
+ // kernel_activity::global().epoch() at the ENTER of this thread's launch in
+ // flight (the runtime call's, for a driver launch under one), so its EXIT
+@@ -1183,8 +1175,10 @@ public:
+   // Enables the callbacks parcagpu uses on `subscriber`; at initialization,
+   // and again when CUPTI attaches again (resubscribe).
+   void enableCallbacks() {
+-    // Enable runtime and driver API callbacks (using Proton's utilities)
+-    proton::setRuntimeCallbacks(subscriber, /*enable=*/true);
++    // Driver API launch callbacks only. A runtime launch makes a driver
++    // launch with the same correlation ID, so the driver callbacks see every
++    // launch; runtime launch callbacks as well would double the callbacks,
++    // and CUPTI's cost, on each one.
+     proton::setLaunchCallbacks(subscriber, /*enable=*/true);
+     // Every driver API call, for the PC sampling gate, once armed.
+     if (pcArmed.load(std::memory_order_acquire))
+@@ -1279,7 +1273,6 @@ public:
+ 
+     // Disable all callbacks
+     if (subscriber) {
+-      proton::setRuntimeCallbacks(subscriber, /*enable=*/false);
+       proton::setLaunchCallbacks(subscriber, /*enable=*/false);
+       if (pcArmed.load(std::memory_order_acquire))
+         proton::cupti::enableDomain<false>(0, subscriber,
+@@ -2053,10 +2046,8 @@ private:
+         // more than the gate's.
+         const bool blockingCb = isBlockingCb(domain, cbid);
+         const bool isBlocking = blockingCb && profiler.blockingCallsOn();
+-        // Other driver calls are subscribed for the gate only (and drains).
+-        const bool gateOnlyCb = (domain == CUPTI_CB_DOMAIN_DRIVER_API &&
+-                                 !isKernelLaunchCb && !isBlocking) ||
+-                                (blockingCb && !isBlocking);
++        // Other calls are subscribed for the gate only (and drains).
++        const bool gateOnlyCb = !isKernelLaunchCb && !isBlocking;
+ 
+         // ENTER: open a sampling window on launch boundary if interval+prob
+         // hits.
+@@ -2067,12 +2058,11 @@ private:
+           // the launch correlation ID that NVTX events read.
+           if (isBlocking)
+             blockingEnter(domain, correlationId);
+-          else if (domain == CUPTI_CB_DOMAIN_RUNTIME_API)
+-            runtimeEnterCorrelationId = correlationId;
++          else
++            launchCorrelationId = correlationId;
+ 
+           // A launch: turn kernel activity on or off if due, and note
+-          // whether it is on, at the outermost call (a driver launch under a
+-          // runtime one has the runtime call's correlation ID).
++          // whether it is on.
+           if (!isBlocking) {
+             auto &activity = kernel_activity::global();
+             const bool capturing =
+@@ -2093,9 +2083,7 @@ private:
+                 isKernelLaunchCb &&
+                     (cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch ||
+                      cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz));
+-            if (domain == CUPTI_CB_DOMAIN_RUNTIME_API ||
+-                correlationId != runtimeEnterCorrelationId)
+-              launchEnterEpoch = activity.epoch();
++            launchEnterEpoch = activity.epoch();
+           }
+ 
+           if (profiler.pcSamplingReady()) {
+@@ -2237,56 +2225,17 @@ private:
+         if (!recorded && !pcSampling)
+           return;
+ 
+-        const char *name = callbackName(
+-            domain, cbid, cbdata,
+-            correlationId == driverLaunchCorrelationId ? driverLaunchName
+-                                                       : nullptr);
+-        int signedCbid;
+-
+-        if (domain == CUPTI_CB_DOMAIN_DRIVER_API) {
+-          // Skip if this driver call is under a runtime call (same correlation
+-          // ID); the runtime call reports it under this name.
+-          if (correlationId == runtimeEnterCorrelationId) {
+-            driverLaunchName = name;
+-            driverLaunchCorrelationId = correlationId;
+-            PLOG_TRACE(kLogComponent,
+-                       "Skipping driver EXIT correlationId=%u - "
+-                       "runtime will handle",
+-                       correlationId);
+-            return;
+-          }
+-          // Pure driver call (no runtime wrapper) - use negative cbid
+-          signedCbid = -(int)cbid;
+-          PLOG_TRACE(kLogComponent,
+-                     "Driver API callback: cbid=%d, "
+-                     "correlationId=%u, func=%s",
+-                     cbid, correlationId, name);
+-        } else if (domain == CUPTI_CB_DOMAIN_RUNTIME_API) {
+-          signedCbid = (int)cbid;
+-          runtimeEnterCorrelationId = 0; // Clear after use
+-          PLOG_TRACE(kLogComponent,
+-                     "Runtime API callback: cbid=%d, "
+-                     "correlationId=%u, func=%s",
+-                     cbid, correlationId, name);
+-        } else {
+-          return;
+-        }
++        const char *name = callbackName(domain, cbid, cbdata, nullptr);
++        // A driver launch: negative cbid.
++        const int signedCbid = -(int)cbid;
++        PLOG_TRACE(kLogComponent,
++                   "Driver API callback: cbid=%d, correlationId=%u, func=%s",
++                   cbid, correlationId, name);
+ 
+-        // Check if this is a graph launch (rate-limited via a separate bucket).
+-        bool isGraphLaunch = false;
+-        if (signedCbid < 0) {
+-          // Driver API: cuGraphLaunch = 514, cuGraphLaunch_ptsz = 515
+-          int driverCbid = -signedCbid;
+-          isGraphLaunch =
+-              (driverCbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch ||
+-               driverCbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz);
+-        } else {
+-          // Runtime API: cudaGraphLaunch = 311, cudaGraphLaunch_ptsz = 312
+-          isGraphLaunch =
+-              (signedCbid == CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_v10000 ||
+-               signedCbid ==
+-                   CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_ptsz_v10000);
+-        }
++        // Graph launches are rate-limited via a separate bucket.
++        const bool isGraphLaunch =
++            cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch ||
++            cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz;
+ 
+         // Rate limit via per-class buckets (eager vs graph). Skip when this
+         // launch's context is PC sampling, whichever thread opened the window:
+diff --git a/src/nvtx_collector.cpp b/src/nvtx_collector.cpp
+index 664c171..8f652a7 100644
+--- a/src/nvtx_collector.cpp
++++ b/src/nvtx_collector.cpp
+@@ -221,7 +221,7 @@ void captureEvent(uint16_t kind, uint32_t domainId, uint64_t rangeId,
+   struct nvtx_event *ev = &s->events[i];
+   ev->timestamp_ns = nowNs();
+   ev->tid = static_cast<uint32_t>(syscall(SYS_gettid));
+-  ev->correlation_id = currentRuntimeCorrelationId();
++  ev->correlation_id = currentLaunchCorrelationId();
+   ev->domain_id = domainId;
+   ev->kind = kind;
+   ev->flags = 0;
+diff --git a/src/nvtx_collector.h b/src/nvtx_collector.h
+index 0066959..20a5049 100644
+--- a/src/nvtx_collector.h
++++ b/src/nvtx_collector.h
+@@ -42,9 +42,9 @@ void emitResourceName(uint32_t kind, uint64_t id, const char *name);
+ 
+ } // namespace nvtx
+ 
+-// The calling thread's in-flight CUDA runtime correlation id, or 0. Defined
+-// in cupti.cpp.
+-uint32_t currentRuntimeCorrelationId();
++// The correlation id of the calling thread's latest CUDA launch, or 0.
++// Defined in cupti.cpp.
++uint32_t currentLaunchCorrelationId();
+ 
+ } // namespace parcagpu
+ 
+diff --git a/test/test-pc-mock.sh b/test/test-pc-mock.sh
+index 9e71114..0e66e77 100755
+--- a/test/test-pc-mock.sh
++++ b/test/test-pc-mock.sh
+@@ -178,10 +178,11 @@ check_expr() {
+ }
+ 
+ # The mock's runtime launches carry an unreadable symbolName, as CUPTI's can;
+-# with PARCAGPU_DEBUG, reading it would crash the process.
++# with PARCAGPU_DEBUG, reading it would crash the process. Only the driver
++# launch under each one is reported, under the kernel's name.
+ check_expr "test_cupti_prof exited cleanly" "[ \"$TEST_RC\" -eq 0 ]"
+ check "runtime launches named after their driver launch" \
+-  "Runtime API callback: cbid=211, .*func=_Z11mock_kernelv" "$TEST_LOG"
++  "Driver API callback: cbid=307, .*func=_Z11mock_kernelv" "$TEST_LOG"
+ 
+ # PC sampling + cubin + source correlation (no GPU).
+ check "PC sampling initialized" "PC sampling initialized" "$PC_TEST_LOG"

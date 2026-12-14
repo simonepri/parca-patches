@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:29:19 +0000
+Subject: [PATCH] fix: add PARCAGPU_DISABLE to leave CUPTI to torch.profiler
+
+CUPTI takes one subscriber per process, across copies of libcupti, and
+parcagpu subscribes in cuInit. A later torch.profiler session then fails
+cuptiSubscribe with CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED, logs a
+warning, and records no CUDA activity. Without the injection the repro
+records 600 CUDA events; with it, 0. A job could only get its GPU trace
+back by being taken out of the injection altogether.
+
+PARCAGPU_DISABLE=1 (any value but empty or 0) now makes InitializeInjection
+return before parcagpu loads CUPTI, logging why on the log probe, so the
+other tool gets CUPTI. It is read once, in cuInit. The README says so, and
+that CUDA 13.3's multiple subscribers need every subscriber on the _v2
+APIs, which neither parcagpu nor PyTorch uses yet.
+---
+ CMakeLists.txt      | 17 +++++++++++
+ README.md           | 19 ++++++++++--
+ src/cupti.cpp       | 12 ++++++++
+ src/env_config.cpp  |  1 +
+ test/mock_cupti.c   |  7 +++++
+ test/test_disable.c | 74 +++++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 127 insertions(+), 3 deletions(-)
+ create mode 100644 test/test_disable.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c957ac0..36b6066 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -309,6 +309,21 @@ if(BUILD_TESTS)
+         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+     )
+ 
++    # Another CUPTI client subscribing after parcagpu (disable test).
++    add_executable(test_disable
++        test/test_disable.c
++    )
++    target_link_libraries(test_disable
++        dl
++        -Wl,--no-as-needed
++        cuda_mock
++        cupti_mock
++        -Wl,--as-needed
++    )
++    set_target_properties(test_disable PROPERTIES
++        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
++    )
++
+     # Create libcuda.so.1 symlink for test (Proton expects libcuda.so.1)
+     add_custom_command(TARGET cuda_mock POST_BUILD
+         COMMAND ${CMAKE_COMMAND} -E create_symlink
+@@ -547,6 +562,8 @@ if(BUILD_TESTS)
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-loader-lock.sh)
+     parcagpu_test(fork-exit LABELS mock TIMEOUT 30
+         COMMAND ${PARCAGPU_TEST_BIN}/test_fork_exit ${PARCAGPU_TEST_LIB})
++    parcagpu_test(disable LABELS mock TIMEOUT 30
++        COMMAND ${PARCAGPU_TEST_BIN}/test_disable ${PARCAGPU_TEST_LIB})
+     parcagpu_test(cubin-reload LABELS mock
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-cubin-reload.sh)
+     parcagpu_test(exit-callbacks LABELS mock TIMEOUT 30
+diff --git a/README.md b/README.md
+index f6eb283..1604e12 100644
+--- a/README.md
++++ b/README.md
+@@ -68,9 +68,21 @@ reasons.
+ 
+ An application may load its own `libcupti.so.12` or `.13`, as PyTorch does.
+ parcagpu still loads its bundled copy, so the process has two. CUPTI takes
+-one subscriber per process: if the application starts its own CUPTI profiler
+-(such as `torch.profiler`) first, parcagpu records nothing; if it starts one
+-later, that profiler fails with `CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED`.
++one subscriber per process, across copies: if the application starts its own
++CUPTI profiler first, parcagpu records nothing; if it starts one later, that
++profiler gets `CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED`. parcagpu
++subscribes in `cuInit`, so it is almost always first. `torch.profiler` then
++logs a warning (`CUPTI initialization failed - CUDA profiler activities will be
++missing`) and records CPU events only, with no kernels, memcpys or other CUDA
++activity.
++
++To use such a tool, launch the process with `PARCAGPU_DISABLE=1`: parcagpu
++then does not load CUPTI at all, and the tool gets it. The
++variable is read once, in `cuInit`, so it has to be set before CUDA starts
++(at launch, or in Python before the first CUDA call); setting it later has
++no effect. CUDA 13.3 with driver r610 or newer lets several subscribers trace
++activity at once, but only if every one of them uses CUPTI's `_v2` APIs,
++which neither parcagpu nor PyTorch does yet.
+ 
+ ### Environment variables
+ 
+@@ -90,6 +102,7 @@ variable or an invalid value is logged as a warning (see [Logging](#logging)).
+ | `PARCAGPU_METADATA_REFRESH_MS` | 30000 | How often cubins, the stall reason map and `gpu_config` are re-emitted. A consumer that attaches while another is attached gets them only then: the USDT semaphore stays at 1. |
+ | `PARCAGPU_BLOCKING_THRESHOLD_US` | 10 | Threshold T for `cuda_blocking_call`. Calls blocked at least T are reported with weight = duration, shorter ones with probability duration/T and weight T, so summed weights estimate total blocked time without bias. 0 reports every call. |
+ | `PARCAGPU_LOG_LEVEL` | `info` | Lowest level on the `log` probe: `debug`, `info`, `warn` or `error`. |
++| `PARCAGPU_DISABLE` | unset | Set to `1` to keep parcagpu off in this process, leaving CUPTI to another tool such as `torch.profiler` (see [Bundled CUPTI](#bundled-cupti)). Read once, in `cuInit`. `0` or empty leaves parcagpu on. |
+ | `PARCAGPU_DEBUG` | unset | Every log record, `trace` included, on stderr. Without it only errors go to stderr. |
+ | `PARCAGPU_GATE_STATS` | unset | Print the PC sampling gate's counters every 10 s. |
+ 
+diff --git a/src/cupti.cpp b/src/cupti.cpp
+index a697ecc..0d368fe 100644
+--- a/src/cupti.cpp
++++ b/src/cupti.cpp
+@@ -2238,6 +2238,18 @@ static void exitCleanup() {
+ extern "C" int InitializeInjection(void) {
+   PLOG_DEBUG(kLogComponent, "InitializeInjection called");
+   try {
++    // CUPTI takes one subscriber per process, so while parcagpu holds it,
++    // tools such as torch.profiler record no GPU activity. PARCAGPU_DISABLE
++    // leaves CUPTI untouched (not even loaded) for them.
++    if (const char *v = getenv("PARCAGPU_DISABLE");
++        v && *v && strcmp(v, "0") != 0) {
++      PLOG_INFO(kLogComponent,
++                "parcagpu %s inactive: disabled by PARCAGPU_DISABLE; CUPTI is "
++                "left to other tools",
++                parcagpu::buildVersion());
++      parcagpu::log::startPoller(); // tell a late agent why there is no data
++      return 1;
++    }
+     auto &profiler = parcagpu::CuptiProfiler::instance();
+     if (!profiler.initialize()) {
+       parcagpu::log::startPoller(); // replay the failure to a late agent
+diff --git a/src/env_config.cpp b/src/env_config.cpp
+index d0e654b..f55ff3e 100644
+--- a/src/env_config.cpp
++++ b/src/env_config.cpp
+@@ -17,6 +17,7 @@ static constexpr const char *kComponent = "env_config";
+ // Known PARCAGPU_* environment variables.
+ static const char *knownVars[] = {
+     "PARCAGPU_DEBUG",
++    "PARCAGPU_DISABLE",
+     "PARCAGPU_LOG_LEVEL",
+     "PARCAGPU_RATE_LIMIT",
+     "PARCAGPU_GRAPH_RATE_LIMIT",
+diff --git a/test/mock_cupti.c b/test/mock_cupti.c
+index e31f9ad..a8b528b 100644
+--- a/test/mock_cupti.c
++++ b/test/mock_cupti.c
+@@ -42,6 +42,8 @@ CUptiResult cuptiGetResultString(CUptiResult result, const char **str) {
+   return CUPTI_SUCCESS;
+ }
+ 
++static int __cupti_subscribed = 0;
++
+ CUptiResult cuptiSubscribe(CUpti_SubscriberHandle *subscriber,
+                            CUpti_CallbackFunc callback, void *userdata) {
+   fprintf(stderr, "[MOCK_CUPTI] cuptiSubscribe()\n");
+@@ -49,6 +51,10 @@ CUptiResult cuptiSubscribe(CUpti_SubscriberHandle *subscriber,
+   const char *fail = getenv("MOCK_CUPTI_SUBSCRIBE_RESULT");
+   if (fail && atoi(fail) != 0)
+     return (CUptiResult)atoi(fail);
++  // CUPTI takes one subscriber per process.
++  if (__cupti_subscribed)
++    return CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED;
++  __cupti_subscribed = 1;
+   __cupti_runtime_api_callback = callback;
+   __cupti_runtime_api_userdata = userdata;
+   *subscriber = (CUpti_SubscriberHandle)0x1234;
+@@ -257,6 +263,7 @@ CUptiResult cuptiGetContextId(CUcontext context, uint32_t *contextId) {
+ CUptiResult cuptiUnsubscribe(CUpti_SubscriberHandle subscriber) {
+   (void)subscriber; // Mark as intentionally unused
+   fprintf(stderr, "[MOCK_CUPTI] cuptiUnsubscribe()\n");
++  __cupti_subscribed = 0;
+   return CUPTI_SUCCESS;
+ }
+ 
+diff --git a/test/test_disable.c b/test/test_disable.c
+new file mode 100644
+index 0000000..a70d342
+--- /dev/null
++++ b/test/test_disable.c
+@@ -0,0 +1,74 @@
++// test_disable.c: with PARCAGPU_DISABLE=1, InitializeInjection leaves CUPTI
++// alone, so another CUPTI client (torch.profiler, here this program) can
++// subscribe; without it, parcagpu holds CUPTI's one subscriber slot and the
++// other client gets CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED. Each case
++// runs in its own child process. Run by `make test-disable`.
++#include <cupti.h>
++#include <dlfcn.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++static void otherTool(CUpti_CallbackId cbid, const void *data, void *userdata,
++                      CUpti_CallbackDomain domain) {
++  (void)cbid, (void)data, (void)userdata, (void)domain;
++}
++
++// Initializes parcagpu with PARCAGPU_DISABLE set to disable (NULL: unset),
++// then subscribes as another CUPTI client. Exits 0 if that gets want.
++static void runCase(const char *lib, const char *disable, CUptiResult want) {
++  if (disable)
++    setenv("PARCAGPU_DISABLE", disable, 1);
++  else
++    unsetenv("PARCAGPU_DISABLE");
++  void *h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
++  if (!h) {
++    fprintf(stderr, "FAIL: dlopen: %s\n", dlerror());
++    _exit(1);
++  }
++  int (*initFunc)(void) = (int (*)(void))dlsym(h, "InitializeInjection");
++  if (!initFunc || initFunc() != 1) {
++    fprintf(stderr, "FAIL: InitializeInjection did not succeed\n");
++    _exit(1);
++  }
++  CUpti_SubscriberHandle sub;
++  CUptiResult got = cuptiSubscribe(&sub, (CUpti_CallbackFunc)otherTool, NULL);
++  fprintf(stderr,
++          "%s: PARCAGPU_DISABLE=%s: other client's cuptiSubscribe = %d "
++          "(want %d)\n",
++          got == want ? "PASS" : "FAIL", disable ? disable : "(unset)",
++          (int)got, (int)want);
++  _exit(got == want ? 0 : 1);
++}
++
++int main(int argc, char **argv) {
++  if (argc != 2) {
++    fprintf(stderr, "usage: %s <libparcagpucupti.so>\n", argv[0]);
++    return 2;
++  }
++  static const struct {
++    const char *disable;
++    CUptiResult want;
++  } cases[] = {
++      {NULL, CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED},
++      {"0", CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED},
++      {"1", CUPTI_SUCCESS},
++  };
++  int failed = 0;
++  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
++    fflush(NULL);
++    pid_t pid = fork();
++    if (pid < 0) {
++      perror("fork");
++      return 1;
++    }
++    if (pid == 0)
++      runCase(argv[1], cases[i].disable, cases[i].want);
++    int status = 0;
++    waitpid(pid, &status, 0);
++    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
++      failed = 1;
++  }
++  return failed;
++}

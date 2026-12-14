@@ -54,7 +54,7 @@ reconfiguration waits for a later launch.
  6 files changed, 191 insertions(+), 7 deletions(-)
 
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index cf759f7..52111d7 100644
+index ba6337c..3c1a9a7 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -257,6 +257,15 @@ public:
@@ -82,7 +82,7 @@ index cf759f7..52111d7 100644
        PLOG_DEBUG(kLogComponent, "PC sampling enabled (serialized mode)");
      } else {
        PLOG_DEBUG(kLogComponent,
-@@ -1757,7 +1768,18 @@ private:
+@@ -1756,7 +1767,18 @@ private:
              // Sample if the agent's configuration grants this context's
              // device, or with no agent configuration if the environment asks.
              const AgentConfig cfg = agentCtlConfig();
@@ -426,6 +426,3 @@ index 24b3d8b..0055a41 100644
    fprintf(stderr, "[Process %d] Loading library: %s\n", proc_id, lib_path);
    fprintf(stderr, "[Process %d] Configuration:\n", proc_id);
    fprintf(stderr, "  Processes: %d\n", config.num_procs);
--- 
-2.53.0
-

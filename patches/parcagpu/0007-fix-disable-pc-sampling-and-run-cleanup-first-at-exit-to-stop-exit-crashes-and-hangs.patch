@@ -55,7 +55,7 @@ cleanup wait runs out, then left enabled, and cleanup goes on.
  create mode 100644 test/test_exit_pc_sampling.c
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 72c6adf..4ccccb0 100644
+index cd6b683..94e0834 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -130,6 +130,7 @@ add_library(parcagpucupti SHARED
@@ -104,7 +104,7 @@ index 72c6adf..4ccccb0 100644
      if(GO_EXECUTABLE)
          add_test(NAME agent-ctl COMMAND ${GO_EXECUTABLE} test -count=1 ./...
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index 34774a8..453b746 100644
+index 02302f3..a53dcf5 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -37,6 +37,7 @@
@@ -204,7 +204,7 @@ index 34774a8..453b746 100644
      // PC sampling data is drained in finalize() during CONTEXT_DESTROY_STARTING
      // when the CUDA context is still valid. By the time cleanup() runs, the
      // context may already be dead, so we don't drain here.
-@@ -1847,6 +1908,7 @@ private:
+@@ -1846,6 +1907,7 @@ private:
                                              cfg.active ? cfg.factor : 0,
                                              cfg.active ? cfg.hwBufferMB : 0,
                                              agentCtlGeneration(), cfg.active);
@@ -212,7 +212,7 @@ index 34774a8..453b746 100644
                  // Under the agent, its window and gap set the duty cycle (per
                  // context, in start()); else the dice roll, steered by the
                  // rate controller.
-@@ -2034,6 +2096,16 @@ private:
+@@ -2033,6 +2095,16 @@ private:
    }
  };
  
@@ -229,7 +229,7 @@ index 34774a8..453b746 100644
  } // namespace parcagpu
  
  // CUPTI initialization function required for CUDA_INJECTION64_PATH.
-@@ -2047,15 +2119,8 @@ extern "C" int InitializeInjection(void) {
+@@ -2046,15 +2118,8 @@ extern "C" int InitializeInjection(void) {
        parcagpu::log::startPoller(); // replay the failure to a late agent
        return 0; // Return 0 on failure, but don't break injection
      }
@@ -636,6 +636,3 @@ index 0000000..5f8090d
 +  }
 +  exit(0);
 +}
--- 
-2.53.0
-

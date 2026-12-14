@@ -61,7 +61,7 @@ buffers to flush.
  create mode 100644 test/test_kernel_activity.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e31176c..e39f940 100644
+index 5f49468..2f4458c 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -125,6 +125,7 @@ add_library(parcagpucupti SHARED
@@ -72,7 +72,7 @@ index e31176c..e39f940 100644
      src/kernel_stats.cpp
      src/log.cpp
      src/nvtx_collector.cpp
-@@ -358,6 +359,21 @@ if(BUILD_TESTS)
+@@ -369,6 +370,21 @@ if(BUILD_TESTS)
          RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
      )
  
@@ -94,7 +94,7 @@ index e31176c..e39f940 100644
      # ---- CTest registration ------------------------------------------------
      #
      # Labels select what runs where:
-@@ -417,6 +433,8 @@ if(BUILD_TESTS)
+@@ -430,6 +446,8 @@ if(BUILD_TESTS)
      # entropy.
      parcagpu_test(gate LABELS unit
          COMMAND setarch -R ${PARCAGPU_TEST_BIN}/test_gate)
@@ -103,7 +103,7 @@ index e31176c..e39f940 100644
  
      # mock
      parcagpu_test(cupti-prof LABELS mock
-@@ -451,6 +469,8 @@ if(BUILD_TESTS)
+@@ -464,6 +482,8 @@ if(BUILD_TESTS)
      parcagpu_test(pc-mock LABELS root
          REQUIRES ${PARCAGPU_BPF_PARSER}
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-pc-mock.sh)
@@ -113,10 +113,10 @@ index e31176c..e39f940 100644
          REQUIRES ${PARCAGPU_BPF_PARSER}
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-nvtx-real.sh)
 diff --git a/README.md b/README.md
-index 0a42a23..a8d6a5d 100644
+index 3101b95..c4182a6 100644
 --- a/README.md
 +++ b/README.md
-@@ -73,6 +73,8 @@ variable or an invalid value is logged as a warning (see [Logging](#logging)).
+@@ -74,6 +74,8 @@ variable or an invalid value is logged as a warning (see [Logging](#logging)).
  |---|---|---|
  | `PARCAGPU_RATE_LIMIT` | 100 / GPUs | Kernel launches per second per thread that reach the probes (token bucket). Split across the machine's GPUs (`/proc/driver/nvidia/gpus`, not only those the process sees), so with a launching thread per GPU the machine sends about 100/s: 12.5 per thread on 8 GPUs. |
  | `PARCAGPU_GRAPH_RATE_LIMIT` | 20 / GPUs | The same for graph launches (`cuGraphLaunch`, `cudaGraphLaunch`), from a separate bucket, so graph replays can't flood the probes and eager bursts can't starve graphs. |
@@ -125,7 +125,7 @@ index 0a42a23..a8d6a5d 100644
  | `PARCAGPU_PC_SAMPLING_RATE` | unset | Set to enable PC sampling: target samples per second, reached by adjusting each window's dice-roll probability. 0 enables it at a fixed probability. Needs access to the GPU performance counters: CAP_SYS_ADMIN, or the driver loaded with `NVreg_RestrictProfilingToAdminUsers=0`; without it parcagpu keeps PC sampling off. |
  | `PARCAGPU_SAMPLING_FACTOR` | 20 | PC sampling period, 2^factor cycles per SM, 5-31. Applied instead of CUPTI's per-GPU default (10 on a GB10). |
  | `PARCAGPU_PC_HW_BUFFER_MB` | unset | CUPTI's PC sampling hardware buffer in MB, up to 4096. Unset, 0 or out of range: CUPTI's 512 MB. On a GB10, forcing any size has made PC sampling return no data. |
-@@ -101,7 +103,7 @@ checks first. A 0 leaves the setting to the environment.
+@@ -102,7 +104,7 @@ checks first. A 0 leaves the setting to the environment.
  | PC hardware buffer, 1-4096 MB | `PARCAGPU_PC_HW_BUFFER_MB` | Taken at a context's next PC sampling setup: a granted device's next launch outside a window, otherwise when granted. Reported. |
  | Metadata refresh | `PARCAGPU_METADATA_REFRESH_MS` | From the next launch; lowering it refreshes at once. |
  | Blocking threshold, 1 µs-1 s | `PARCAGPU_BLOCKING_THRESHOLD_US` | From the next blocking call. The environment's 0 (every call) has no equivalent. |
@@ -134,7 +134,7 @@ index 0a42a23..a8d6a5d 100644
  
  parcagpu acknowledges a configuration once it takes effect, so an ack with a
  device off means its GPU is free. A small thread does this within ~100 ms even
-@@ -119,9 +121,9 @@ the driver API, positive for the runtime API. Timestamps are
+@@ -120,9 +122,9 @@ the driver API, positive for the runtime API. Timestamps are
  | Probe | Arguments | Description |
  |---|---|---|
  | `cuda_correlation` | correlationId, cbid, name | A launch (kernel or graph), from the launching thread so the CPU stack is the caller's. Rate limited. |
@@ -146,7 +146,7 @@ index 0a42a23..a8d6a5d 100644
  | `cuda_blocking_call` | startNs, endNs, cbid, deviceId, weightNs | A CUDA call that blocked the host thread: GPU waits (synchronize, sync memcpy, free, stream and event queries), device and pinned allocation, VMM map and unmap, module loading, graph instantiate, update and upload. Async enqueues are excluded. Fired inside the call. `deviceId` is `UINT32_MAX` if unknown; `weightNs` is the time the sample stands for (see `PARCAGPU_BLOCKING_THRESHOLD_US`). Agent only: on while the agent sets `PARCAGPU_FEATURE_BLOCKING_CALLS`. |
  | `pc_sample_batch` | records, count, deviceId | PC sampling records. |
  | `stall_reason_map` | names, count | Stall reason names. Metadata. |
-@@ -291,6 +293,7 @@ src/
+@@ -292,6 +294,7 @@ src/
    pc_gate.cpp         PC sampling gate
    agent_ctl.cpp       Control from parca-agent; schema in parcagpu_ctl.h
    procctl.h           Vendored procctl (process side)
@@ -1623,6 +1623,3 @@ index 0000000..c2e1ea3
 +  std::printf("PASS\n");
 +  return 0;
 +}
--- 
-2.53.0
-
