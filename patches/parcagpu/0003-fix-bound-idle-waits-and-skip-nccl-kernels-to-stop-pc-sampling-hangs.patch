@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Wed, 9 Dec 2026 23:41:14 +0000
+Date: Wed, 16 Dec 2026 09:29:53 +0000
 Subject: [PATCH] fix: keep PC sampling from hanging NCCL ranks
 
 While a context samples (KERNEL_SERIALIZED), CUPTI makes each kernel launch
@@ -50,11 +50,11 @@ reconfiguration waits for a later launch.
  src/pc_sampling.h        |   6 ++
  test/mock_cuda.c         |  15 ++++-
  test/test-pc-contexts.sh |  20 ++++++-
- test/test_cupti_prof.c   |  12 ++++
- 6 files changed, 191 insertions(+), 7 deletions(-)
+ test/test_cupti_prof.c   |  17 +++++-
+ 6 files changed, 194 insertions(+), 9 deletions(-)
 
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index ba6337c..3c1a9a7 100644
+index 17f4ee8..2aeebf7 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -257,6 +257,15 @@ public:
@@ -82,7 +82,7 @@ index ba6337c..3c1a9a7 100644
        PLOG_DEBUG(kLogComponent, "PC sampling enabled (serialized mode)");
      } else {
        PLOG_DEBUG(kLogComponent,
-@@ -1756,7 +1767,18 @@ private:
+@@ -1752,7 +1763,18 @@ private:
              // Sample if the agent's configuration grants this context's
              // device, or with no agent configuration if the environment asks.
              const AgentConfig cfg = agentCtlConfig();
@@ -103,7 +103,7 @@ index ba6337c..3c1a9a7 100644
                  g_streamCaptures.load(std::memory_order_relaxed) == 0) {
                auto &st = g_pcSamplingState;
 diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
-index 7fe2182..b416223 100644
+index dab32d9..211abe9 100644
 --- a/src/pc_sampling.cpp
 +++ b/src/pc_sampling.cpp
 @@ -12,11 +12,14 @@
@@ -268,7 +268,7 @@ index 7fe2182..b416223 100644
    for (CUcontext ctx : enabled) {
      bool pushed = agentCtlPushContext(ctx);
 diff --git a/src/pc_sampling.h b/src/pc_sampling.h
-index 028f1fc..1120963 100644
+index da44510..ad59c51 100644
 --- a/src/pc_sampling.h
 +++ b/src/pc_sampling.h
 @@ -126,6 +126,12 @@ public:
@@ -362,10 +362,10 @@ index 159df8e..4f8d364 100755
  
  [ "$fail" = 0 ] && echo "PASS" || { echo "FAILED"; exit 1; }
 diff --git a/test/test_cupti_prof.c b/test/test_cupti_prof.c
-index 24b3d8b..0055a41 100644
+index e94f9ff..03c1bb1 100644
 --- a/test/test_cupti_prof.c
 +++ b/test/test_cupti_prof.c
-@@ -33,6 +33,7 @@ typedef struct {
+@@ -34,6 +34,7 @@ typedef struct {
    bool stress;              // Stress mode: no sleeps, fire as fast as possible
    int sync_us;              // Per-iteration stream sync blocking time (0 = off)
    bool no_activities;       // No kernel records for any launch
@@ -373,7 +373,7 @@ index 24b3d8b..0055a41 100644
  } TestConfig;
  
  void print_usage(const char *prog) {
-@@ -76,6 +77,8 @@ void print_usage(const char *prog) {
+@@ -77,6 +78,8 @@ void print_usage(const char *prog) {
    fprintf(stderr, "  --no-activities       Generate no kernel records, as "
                    "CUPTI with kernel\n"
                    "                        activity off\n");
@@ -382,7 +382,7 @@ index 24b3d8b..0055a41 100644
    fprintf(stderr, "  --help, -h            Show this help message\n");
    fprintf(stderr, "\nExamples:\n");
    fprintf(stderr, "  # Simple test (backward compatible)\n");
-@@ -164,6 +167,8 @@ TestConfig parse_args(int argc, char **argv, const char **lib_path) {
+@@ -165,6 +168,8 @@ TestConfig parse_args(int argc, char **argv, const char **lib_path) {
        config.sync_us = atoi(argv[i] + 10);
      } else if (strcmp(argv[i], "--no-activities") == 0) {
        config.no_activities = true;
@@ -391,7 +391,7 @@ index 24b3d8b..0055a41 100644
      } else {
        fprintf(stderr, "Unknown option: %s\n", argv[i]);
        print_usage(argv[0]);
-@@ -440,6 +445,10 @@ static __thread bool tls_should_generate_activities;
+@@ -441,6 +446,10 @@ static __thread bool tls_should_generate_activities;
  // the kernel activity's deviceId.
  static int g_num_gpus = 1;
  
@@ -402,23 +402,35 @@ index 24b3d8b..0055a41 100644
  static CUcontext mock_context_for(uint32_t correlationId) {
    return (CUcontext)(uintptr_t)(1 + correlationId % (uint32_t)g_num_gpus);
  }
-@@ -465,6 +474,7 @@ NOINLINE CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX,
+@@ -483,15 +492,17 @@ NOINLINE CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX,
    (void)extra;
  
    // DRIVER ENTER callback
-+  tls_cbdata.symbolName = g_symbol;
++  // The kernel named by --symbol (such as an NCCL kernel), else a mock one.
++  const char *name = g_symbol ? g_symbol : kMockKernelName;
    tls_cbdata.callbackSite = CUPTI_API_ENTER;
    tls_cbdata.correlationId = tls_correlation_id;
+-  tls_cbdata.symbolName = kMockKernelName;
++  tls_cbdata.symbolName = name;
    fire_cupti_callback(CUPTI_CB_DOMAIN_DRIVER_API,
-@@ -515,6 +525,7 @@ NOINLINE cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim,
+                       CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel, &tls_cbdata);
+ 
+   // DRIVER EXIT callback
+   tls_cbdata.callbackSite = CUPTI_API_EXIT;
+-  tls_cbdata.symbolName = kMockKernelName;
++  tls_cbdata.symbolName = name;
+   fire_cupti_callback(CUPTI_CB_DOMAIN_DRIVER_API,
+                       CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel, &tls_cbdata);
+ 
+@@ -535,6 +546,7 @@ NOINLINE cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim,
    (void)stream;
  
    // RUNTIME ENTER callback
 +  tls_cbdata.symbolName = g_symbol;
    tls_cbdata.callbackSite = CUPTI_API_ENTER;
    tls_cbdata.correlationId = tls_correlation_id;
-   fire_cupti_callback(CUPTI_CB_DOMAIN_RUNTIME_API,
-@@ -1061,6 +1072,7 @@ int main(int argc, char **argv) {
+   tls_cbdata.symbolName = g_unreadable_name;
+@@ -1084,6 +1096,7 @@ int main(int argc, char **argv) {
  
    g_num_gpus = config.num_gpus > 0 ? config.num_gpus : 1;
    g_sync_us = config.sync_us;
@@ -426,3 +438,6 @@ index 24b3d8b..0055a41 100644
    fprintf(stderr, "[Process %d] Loading library: %s\n", proc_id, lib_path);
    fprintf(stderr, "[Process %d] Configuration:\n", proc_id);
    fprintf(stderr, "  Processes: %d\n", config.num_procs);
+-- 
+2.53.0
+

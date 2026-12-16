@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 23:56:44 +0000
+Date: Wed, 16 Dec 2026 09:29:53 +0000
 Subject: [PATCH] fix: record kernel activity in windows instead of on every
  launch
 
@@ -41,7 +41,7 @@ buffers to flush.
  README.md                     |   9 +-
  ebpf/cupti_bpf.h              |   3 +
  src/agent_ctl.cpp             |   5 +-
- src/cupti.cpp                 | 124 +++++++++++++--
+ src/cupti.cpp                 | 121 +++++++++++++--
  src/env_config.cpp            |  18 +++
  src/kernel_activity.cpp       | 150 ++++++++++++++++++
  src/kernel_activity.h         | 149 ++++++++++++++++++
@@ -51,17 +51,17 @@ buffers to flush.
  src/pc_sampling.cpp           |  14 +-
  test/test-flush-count.sh      |  76 +++++++++
  test/test-log.sh              |   2 +-
- test/test-pc-mock.sh          | 177 +++++++++++----------
+ test/test-pc-mock.sh          | 187 ++++++++++++-----------
  test/test_cupti_prof.c        |  18 ++-
  test/test_kernel_activity.cpp | 280 ++++++++++++++++++++++++++++++++++
- 17 files changed, 988 insertions(+), 127 deletions(-)
+ 17 files changed, 989 insertions(+), 133 deletions(-)
  create mode 100644 src/kernel_activity.cpp
  create mode 100644 src/kernel_activity.h
  create mode 100755 test/test-flush-count.sh
  create mode 100644 test/test_kernel_activity.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 5f49468..2f4458c 100644
+index c3097f7..ac0eb76 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -125,6 +125,7 @@ add_library(parcagpucupti SHARED
@@ -72,7 +72,7 @@ index 5f49468..2f4458c 100644
      src/kernel_stats.cpp
      src/log.cpp
      src/nvtx_collector.cpp
-@@ -369,6 +370,21 @@ if(BUILD_TESTS)
+@@ -370,6 +371,21 @@ if(BUILD_TESTS)
          RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
      )
  
@@ -94,7 +94,7 @@ index 5f49468..2f4458c 100644
      # ---- CTest registration ------------------------------------------------
      #
      # Labels select what runs where:
-@@ -430,6 +446,8 @@ if(BUILD_TESTS)
+@@ -431,6 +447,8 @@ if(BUILD_TESTS)
      # entropy.
      parcagpu_test(gate LABELS unit
          COMMAND setarch -R ${PARCAGPU_TEST_BIN}/test_gate)
@@ -103,7 +103,7 @@ index 5f49468..2f4458c 100644
  
      # mock
      parcagpu_test(cupti-prof LABELS mock
-@@ -464,6 +482,8 @@ if(BUILD_TESTS)
+@@ -467,6 +485,8 @@ if(BUILD_TESTS)
      parcagpu_test(pc-mock LABELS root
          REQUIRES ${PARCAGPU_BPF_PARSER}
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-pc-mock.sh)
@@ -113,7 +113,7 @@ index 5f49468..2f4458c 100644
          REQUIRES ${PARCAGPU_BPF_PARSER}
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-nvtx-real.sh)
 diff --git a/README.md b/README.md
-index 3101b95..c4182a6 100644
+index 7a68514..8338365 100644
 --- a/README.md
 +++ b/README.md
 @@ -74,6 +74,8 @@ variable or an invalid value is logged as a warning (see [Logging](#logging)).
@@ -134,7 +134,7 @@ index 3101b95..c4182a6 100644
  
  parcagpu acknowledges a configuration once it takes effect, so an ack with a
  device off means its GPU is free. A small thread does this within ~100 ms even
-@@ -120,9 +122,9 @@ the driver API, positive for the runtime API. Timestamps are
+@@ -121,9 +123,9 @@ Timestamps are `CLOCK_MONOTONIC` ns.
  | Probe | Arguments | Description |
  |---|---|---|
  | `cuda_correlation` | correlationId, cbid, name | A launch (kernel or graph), from the launching thread so the CPU stack is the caller's. Rate limited. |
@@ -146,7 +146,7 @@ index 3101b95..c4182a6 100644
  | `cuda_blocking_call` | startNs, endNs, cbid, deviceId, weightNs | A CUDA call that blocked the host thread: GPU waits (synchronize, sync memcpy, free, stream and event queries), device and pinned allocation, VMM map and unmap, module loading, graph instantiate, update and upload. Async enqueues are excluded. Fired inside the call. `deviceId` is `UINT32_MAX` if unknown; `weightNs` is the time the sample stands for (see `PARCAGPU_BLOCKING_THRESHOLD_US`). Agent only: on while the agent sets `PARCAGPU_FEATURE_BLOCKING_CALLS`. |
  | `pc_sample_batch` | records, count, deviceId | PC sampling records. |
  | `stall_reason_map` | names, count | Stall reason names. Metadata. |
-@@ -292,6 +294,7 @@ src/
+@@ -293,6 +295,7 @@ src/
    pc_gate.cpp         PC sampling gate
    agent_ctl.cpp       Control from parca-agent; schema in parcagpu_ctl.h
    procctl.h           Vendored procctl (process side)
@@ -185,7 +185,7 @@ index 889da7f..ee48528 100644
  uint32_t g_envFeatures = PARCAGPU_FEATURE_KERNEL_STATS;
  
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index c1ec46b..ba6337c 100644
+index 578e06d..17f4ee8 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -29,6 +29,7 @@
@@ -198,7 +198,7 @@ index c1ec46b..ba6337c 100644
  #include "machine_gpus.h"
 @@ -103,6 +104,45 @@ static const char *currentModuleLoadPath() {
  
- uint32_t currentRuntimeCorrelationId() { return runtimeEnterCorrelationId; }
+ uint32_t currentLaunchCorrelationId() { return launchCorrelationId; }
  
 +// kernel_activity::global().epoch() at the ENTER of this thread's launch in
 +// flight (the runtime call's, for a driver launch under one), so its EXIT
@@ -260,7 +260,7 @@ index c1ec46b..ba6337c 100644
      const char *targetRateEnv = getenv("PARCAGPU_PC_SAMPLING_RATE");
      if (targetRateEnv) {
        double r = atof(targetRateEnv);
-@@ -978,9 +1029,15 @@ public:
+@@ -980,9 +1031,15 @@ public:
        return false;
      }
  
@@ -279,7 +279,7 @@ index c1ec46b..ba6337c 100644
      if (result != CUPTI_SUCCESS) {
        PLOG_ERROR(result, kLogComponent,
                   "cuptiActivityEnable(CONCURRENT_KERNEL) failed: %s (%d); no "
-@@ -990,6 +1047,10 @@ public:
+@@ -992,6 +1049,10 @@ public:
        PLOG_DEBUG(kLogComponent, "Enabled CONCURRENT_KERNEL activity");
      }
      kernelActivityEnabled = result == CUPTI_SUCCESS;
@@ -290,7 +290,7 @@ index c1ec46b..ba6337c 100644
      kernel_stats::setActivityEnabled(kernelActivityEnabled);
      if (kernelActivityEnabled)
        setFlushPeriod();
-@@ -1064,10 +1125,12 @@ public:
+@@ -1065,10 +1126,12 @@ public:
      // The forced flush ran completeBuffer for the last records; report them.
      kernel_stats::maybeEmit(/*force=*/true);
  
@@ -307,7 +307,7 @@ index c1ec46b..ba6337c 100644
      }
  
      if (subscriber) {
-@@ -1158,11 +1221,14 @@ private:
+@@ -1159,11 +1222,14 @@ private:
      proton::cupti::getVersion<false>(&cupti);
      PLOG_INFO(kLogComponent,
                "parcagpu %s active: CUDA driver %d.%d.%d, CUPTI v%u (headers "
@@ -323,13 +323,12 @@ index c1ec46b..ba6337c 100644
                !pcSamplingEnabled       ? "off"
                : pcSampling.envSampling ? "on (environment)"
                                         : "available to the agent (set up on "
-@@ -1671,6 +1737,21 @@ private:
-           else if (domain == CUPTI_CB_DOMAIN_RUNTIME_API)
-             runtimeEnterCorrelationId = correlationId;
+@@ -1670,6 +1736,18 @@ private:
+           else
+             launchCorrelationId = correlationId;
  
 +          // A launch: turn kernel activity on or off if due, and note
-+          // whether it is on, at the outermost call (a driver launch under a
-+          // runtime one has the runtime call's correlation ID).
++          // whether it is on.
 +          if (!isBlocking) {
 +            auto &activity = kernel_activity::global();
 +            // No change during a stream capture: CUPTI may make driver calls
@@ -337,15 +336,13 @@ index c1ec46b..ba6337c 100644
 +            activity.onCall(
 +                coarseNowNs(), isKernelLaunchCb, kernelActivityInputs(),
 +                g_streamCaptures.load(std::memory_order_relaxed) > 0);
-+            if (domain == CUPTI_CB_DOMAIN_RUNTIME_API ||
-+                correlationId != runtimeEnterCorrelationId)
-+              launchEnterEpoch = activity.epoch();
++            launchEnterEpoch = activity.epoch();
 +          }
 +
            if (profiler.pcSamplingReady()) {
              // Sample if the agent's configuration grants this context's
              // device, or with no agent configuration if the environment asks.
-@@ -1763,6 +1844,18 @@ private:
+@@ -1762,6 +1840,18 @@ private:
          if (!PARCAGPU_CUDA_CORRELATION_ENABLED())
            return;
  
@@ -361,10 +358,10 @@ index c1ec46b..ba6337c 100644
 +        if (!recorded && !pcSampling)
 +          return;
 +
-         const char *name = callbackName(domain, cbid, cbdata);
-         int signedCbid;
- 
-@@ -1813,7 +1906,7 @@ private:
+         const char *name = callbackName(domain, cbid, cbdata, nullptr);
+         // A driver launch: negative cbid.
+         const int signedCbid = -(int)cbid;
+@@ -1778,7 +1868,7 @@ private:
          // launch's context is PC sampling, whichever thread opened the window:
          // every kernel needs its correlation callback to match PC samples to
          // CPU stacks on the agent side.
@@ -373,13 +370,13 @@ index c1ec46b..ba6337c 100644
            applyRateLimits();
            TokenBucket &limiter =
                isGraphLaunch ? graphCallbackLimiter : callbackLimiter;
-@@ -1826,23 +1919,28 @@ private:
+@@ -1791,23 +1881,28 @@ private:
            }
          }
  
 -        profiler.outstandingEvents++;
-         // Emit USDT probe with signed cbid (negative for driver, positive for
-         // runtime)
+         // Emit the USDT probe with the negated driver cbid; every launch is
+         // reported by its driver callback.
          PARCAGPU_CUDA_CORRELATION(correlationId, signedCbid, name);
  
          // Insert into correlation filter so we can match kernel activities
@@ -927,7 +924,7 @@ index 61f361f..107fd9d 100644
  enum {
    PARCAGPU_PC_OFF = 0,
 diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
-index ccabd20..2fd849f 100644
+index 6c8d68e..dab32d9 100644
 --- a/src/pc_sampling.cpp
 +++ b/src/pc_sampling.cpp
 @@ -5,6 +5,7 @@
@@ -938,7 +935,7 @@ index ccabd20..2fd849f 100644
  #include "log.h"
  #include "parcagpu_ctl.h"
  #include "pc_gate.h"
-@@ -1252,21 +1253,20 @@ bool PCSampling::finalize(CUcontext context) {
+@@ -1267,21 +1268,20 @@ bool PCSampling::finalize(CUcontext context) {
  // sampling is enabled, throughput stays within ~1% of PC sampling off. So
  // kernel activity (kernel_executed, kernel_stats, activity_batch) pauses for
  // the process from the first context set up for PC sampling until the last
@@ -1062,7 +1059,7 @@ index 2fa5ee9..f8b2e47 100755
    "[ $(count "^E code=0 env_config: " "$BT_LOG") -eq 2 ]"
  check_expr "info not on error" "[ $(count "^E .* active: " "$BT_LOG") -eq 0 ]"
 diff --git a/test/test-pc-mock.sh b/test/test-pc-mock.sh
-index 0c6de8c..366f72b 100755
+index 6b634d1..0e66e77 100755
 --- a/test/test-pc-mock.sh
 +++ b/test/test-pc-mock.sh
 @@ -3,11 +3,12 @@
@@ -1093,7 +1090,7 @@ index 0c6de8c..366f72b 100755
  VERBOSE=""
  
  for arg in "$@"; do
-@@ -79,71 +77,84 @@ trap cleanup EXIT
+@@ -79,72 +77,86 @@ trap cleanup EXIT
  # needs the probe's semaphore to rise, which it doesn't when another
  # consumer (a parca-agent on the host) already holds it at 1; the refresh
  # replays them regardless.
@@ -1164,7 +1161,7 @@ index 0c6de8c..366f72b 100755
 +  echo "activity_parser PID: $BPF_PID"
 +
 +  # --- Wait for workload to finish ---
-+  wait "$TEST_PID" 2>/dev/null || true
++  wait "$TEST_PID" 2>/dev/null || TEST_RC=$?
 +  TEST_PID=""
 +  sleep 2
 +
@@ -1209,7 +1206,9 @@ index 0c6de8c..366f72b 100755
 -echo "activity_parser PID: $BPF_PID"
 -
 -# --- Wait for workload to finish ---
--wait "$TEST_PID" 2>/dev/null || true
++# Nonzero if a workload run exits with an error.
+ TEST_RC=0
+-wait "$TEST_PID" 2>/dev/null || TEST_RC=$?
 -TEST_PID=""
 -sleep 2
 -
@@ -1241,8 +1240,21 @@ index 0c6de8c..366f72b 100755
  
  # --- Checks ---
  PASS=true
-@@ -165,18 +176,18 @@ check_expr() {
+@@ -166,28 +178,25 @@ check_expr() {
  }
+ 
+ # The mock's runtime launches carry an unreadable symbolName, as CUPTI's can;
+-# with PARCAGPU_DEBUG, reading it would crash the process. Only driver launch
+-# callbacks are subscribed, so each runtime launch is reported by the driver
+-# launch it makes, under the kernel's name.
++# with PARCAGPU_DEBUG, reading it would crash the process. Only the driver
++# launch under each one is reported, under the kernel's name.
+ check_expr "test_cupti_prof exited cleanly" "[ \"$TEST_RC\" -eq 0 ]"
+-check "launches reported by the driver launch, named" \
++check "runtime launches named after their driver launch" \
+   "Driver API callback: cbid=307, .*func=_Z11mock_kernelv" "$TEST_LOG"
+-check_expr "no runtime launch callbacks" \
+-  "! grep -q 'Runtime API callback' \"$TEST_LOG\""
  
  # PC sampling + cubin + source correlation (no GPU).
 -check "PC sampling initialized" "PC sampling initialized" "$TEST_LOG"
@@ -1273,10 +1285,10 @@ index 0c6de8c..366f72b 100755
  # Authoritative signal: graph kernel activities that PASSED the correlation
  # filter and were emitted (PARCAGPU_KERNEL_EXECUTED + activity_batch). The BPF
 diff --git a/test/test_cupti_prof.c b/test/test_cupti_prof.c
-index 532a8cf..24b3d8b 100644
+index db2526d..e94f9ff 100644
 --- a/test/test_cupti_prof.c
 +++ b/test/test_cupti_prof.c
-@@ -32,6 +32,7 @@ typedef struct {
+@@ -33,6 +33,7 @@ typedef struct {
    uint64_t duration;        // Run for N seconds (default: 5)
    bool stress;              // Stress mode: no sleeps, fire as fast as possible
    int sync_us;              // Per-iteration stream sync blocking time (0 = off)
@@ -1284,7 +1296,7 @@ index 532a8cf..24b3d8b 100644
  } TestConfig;
  
  void print_usage(const char *prog) {
-@@ -72,6 +73,9 @@ void print_usage(const char *prog) {
+@@ -73,6 +74,9 @@ void print_usage(const char *prog) {
        "  --sync-us=N           After each launch iteration, block N us in a\n");
    fprintf(stderr, "                        stream sync (alternating "
                    "runtime/driver; default: 0)\n");
@@ -1294,7 +1306,7 @@ index 532a8cf..24b3d8b 100644
    fprintf(stderr, "  --help, -h            Show this help message\n");
    fprintf(stderr, "\nExamples:\n");
    fprintf(stderr, "  # Simple test (backward compatible)\n");
-@@ -124,7 +128,8 @@ TestConfig parse_args(int argc, char **argv, const char **lib_path) {
+@@ -125,7 +129,8 @@ TestConfig parse_args(int argc, char **argv, const char **lib_path) {
                         .kernel_names = NULL,
                         .duration = 5,
                         .stress = false,
@@ -1304,7 +1316,7 @@ index 532a8cf..24b3d8b 100644
  
    // Check for help first (can be first arg)
    for (int i = 1; i < argc; i++) {
-@@ -157,6 +162,8 @@ TestConfig parse_args(int argc, char **argv, const char **lib_path) {
+@@ -158,6 +163,8 @@ TestConfig parse_args(int argc, char **argv, const char **lib_path) {
        config.stress = true;
      } else if (strncmp(argv[i], "--sync-us=", 10) == 0) {
        config.sync_us = atoi(argv[i] + 10);
@@ -1313,7 +1325,7 @@ index 532a8cf..24b3d8b 100644
      } else {
        fprintf(stderr, "Unknown option: %s\n", argv[i]);
        print_usage(argv[0]);
-@@ -736,7 +743,7 @@ void *worker_thread(void *arg) {
+@@ -758,7 +765,7 @@ void *worker_thread(void *arg) {
        // For graph launches, simulate dropped activities (every 100th graph
        // launch) This tests the fallback cleanup logic for entries that never
        // see kernels
@@ -1322,7 +1334,7 @@ index 532a8cf..24b3d8b 100644
        if (is_graph) {
          uint32_t graph_count = atomic_fetch_add(&graph_launch_counter, 1);
          if ((graph_count % 100) == 0) {
-@@ -762,10 +769,11 @@ void *worker_thread(void *arg) {
+@@ -784,10 +791,11 @@ void *worker_thread(void *arg) {
          if (is_runtime) {
            simulate_runtime_kernel_launch(
                correlationId, CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000,
@@ -1623,3 +1635,6 @@ index 0000000..c2e1ea3
 +  std::printf("PASS\n");
 +  return 0;
 +}
+-- 
+2.53.0
+

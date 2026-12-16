@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Mon, 14 Dec 2026 21:29:19 +0000
+Date: Wed, 16 Dec 2026 09:29:54 +0000
 Subject: [PATCH] fix: add PARCAGPU_DISABLE to leave CUPTI to torch.profiler
 
 CUPTI takes one subscriber per process, across copies of libcupti, and
@@ -26,7 +26,7 @@ APIs, which neither parcagpu nor PyTorch uses yet.
  create mode 100644 test/test_disable.c
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index c957ac0..36b6066 100644
+index 3c2ac61..c0b873b 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -309,6 +309,21 @@ if(BUILD_TESTS)
@@ -51,7 +51,7 @@ index c957ac0..36b6066 100644
      # Create libcuda.so.1 symlink for test (Proton expects libcuda.so.1)
      add_custom_command(TARGET cuda_mock POST_BUILD
          COMMAND ${CMAKE_COMMAND} -E create_symlink
-@@ -547,6 +562,8 @@ if(BUILD_TESTS)
+@@ -548,6 +563,8 @@ if(BUILD_TESTS)
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-loader-lock.sh)
      parcagpu_test(fork-exit LABELS mock TIMEOUT 30
          COMMAND ${PARCAGPU_TEST_BIN}/test_fork_exit ${PARCAGPU_TEST_LIB})
@@ -61,7 +61,7 @@ index c957ac0..36b6066 100644
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-cubin-reload.sh)
      parcagpu_test(exit-callbacks LABELS mock TIMEOUT 30
 diff --git a/README.md b/README.md
-index f6eb283..1604e12 100644
+index b561e5b..359aa20 100644
 --- a/README.md
 +++ b/README.md
 @@ -68,9 +68,21 @@ reasons.
@@ -98,10 +98,10 @@ index f6eb283..1604e12 100644
  | `PARCAGPU_GATE_STATS` | unset | Print the PC sampling gate's counters every 10 s. |
  
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index a697ecc..0d368fe 100644
+index b1f6260..94dbba0 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
-@@ -2238,6 +2238,18 @@ static void exitCleanup() {
+@@ -2200,6 +2200,18 @@ static void exitCleanup() {
  extern "C" int InitializeInjection(void) {
    PLOG_DEBUG(kLogComponent, "InitializeInjection called");
    try {
@@ -244,3 +244,6 @@ index 0000000..a70d342
 +  }
 +  return failed;
 +}
+-- 
+2.53.0
+

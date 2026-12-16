@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Mon, 14 Dec 2026 21:29:06 +0000
+Date: Wed, 16 Dec 2026 09:29:53 +0000
 Subject: [PATCH] fix: load a versioned libcupti when no libcupti.so exists
 
 Outside the bundled copies, parcagpu looks for CUPTI only as
@@ -30,7 +30,7 @@ and how to point it at a CUPTI, and runs without CUPTI.
  create mode 100644 test/test_versioned_cupti.c
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 9f85bde..c957ac0 100644
+index 8a5fbdc..3c2ac61 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -278,6 +278,37 @@ if(BUILD_TESTS)
@@ -71,7 +71,7 @@ index 9f85bde..c957ac0 100644
      # Create libcuda.so.1 symlink for test (Proton expects libcuda.so.1)
      add_custom_command(TARGET cuda_mock POST_BUILD
          COMMAND ${CMAKE_COMMAND} -E create_symlink
-@@ -525,6 +556,8 @@ if(BUILD_TESTS)
+@@ -526,6 +557,8 @@ if(BUILD_TESTS)
      parcagpu_test(exit-pc-sampling-busy LABELS mock TIMEOUT 30
          COMMAND ${PARCAGPU_TEST_BIN}/test_exit_pc_sampling ${PARCAGPU_TEST_LIB}
              --busy)
@@ -81,7 +81,7 @@ index 9f85bde..c957ac0 100644
      if(GO_EXECUTABLE)
          add_test(NAME agent-ctl COMMAND ${GO_EXECUTABLE} test -count=1 ./...
 diff --git a/README.md b/README.md
-index a72ff1f..f6eb283 100644
+index 682d8be..b561e5b 100644
 --- a/README.md
 +++ b/README.md
 @@ -35,9 +35,10 @@ directory. You don't need to set an environment variable.
@@ -115,7 +115,7 @@ index a72ff1f..f6eb283 100644
  `PARCAGPU_DEBUG=1` prints the choice. When PC sampling is on, parcagpu also
  loads the `libnvperf_host.so` (about 110 MB of memory) in the same directory
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index 6eb1fb3..a697ecc 100644
+index 51c6322..b1f6260 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -13,6 +13,7 @@
@@ -364,3 +364,6 @@ index 0000000..9f34981
 +  fflush(stdout);
 +  return 0;
 +}
+-- 
+2.53.0
+
