@@ -1,84 +1,147 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Wed, 16 Dec 2026 09:15:30 +0000
+Date: Wed, 16 Dec 2026 15:30:00 +0000
 Subject: [PATCH] processmanager: keep interpreter proc data that another
  instance still uses
 
+Record which instances, identified by their mapped file, wrote each
+(interpreter type, PID) process data entry, and delete an entry only when the
+last of them deletes it.
 ---
- processmanager/procdata.go      |  55 ++++++++++++++++
- processmanager/procdata_test.go | 110 ++++++++++++++++++++++++++++++++
- processmanager/processinfo.go   |   6 +-
- 3 files changed, 169 insertions(+), 2 deletions(-)
+ processmanager/procdata.go      | 114 +++++++++++++++++
+ processmanager/procdata_test.go | 216 ++++++++++++++++++++++++++++++++
+ processmanager/processinfo.go   |  26 ++--
+ processmanager/types.go         |   4 +
+ 4 files changed, 349 insertions(+), 11 deletions(-)
  create mode 100644 processmanager/procdata.go
  create mode 100644 processmanager/procdata_test.go
 
 diff --git a/processmanager/procdata.go b/processmanager/procdata.go
 new file mode 100644
-index 00000000..a5d31556
+index 00000000..30d44dd1
 --- /dev/null
 +++ b/processmanager/procdata.go
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,114 @@
 +// Copyright The OpenTelemetry Authors
 +// SPDX-License-Identifier: Apache-2.0
 +
 +package processmanager // import "go.opentelemetry.io/ebpf-profiler/processmanager"
 +
 +import (
-+	"reflect"
++	"sync"
++	"unsafe"
 +
 +	"go.opentelemetry.io/ebpf-profiler/interpreter"
 +	"go.opentelemetry.io/ebpf-profiler/libpf"
 +	"go.opentelemetry.io/ebpf-profiler/util"
 +)
 +
-+// procDataUsers counts, per interpreter implementation, the instances attached
-+// to one process that have not been detached yet.
++// procDataKey identifies one entry of interpreter process data in the eBPF maps.
++type procDataKey struct {
++	typ libpf.InterpreterType
++	pid libpf.PID
++}
++
++// procDataOwners records which interpreter instances wrote each entry of
++// interpreter process data.
 +//
 +// The eBPF maps keep interpreter process data per interpreter type and PID, but
-+// the process manager keeps one instance per mapped file. Two instances of the
-+// same interpreter in one process, such as two files handled by the same
-+// interpreter or a process that executes another binary of the same kind,
-+// therefore share one map entry. Only the last of them to detach may delete it:
-+// an earlier delete removes the data the other instance still uses, and the
-+// later delete then fails because the entry is gone.
-+type procDataUsers map[reflect.Type]int
-+
-+func newProcDataUsers(instances map[util.OnDiskFileIdentifier]interpreter.Instance) procDataUsers {
-+	users := make(procDataUsers, len(instances))
-+	for _, instance := range instances {
-+		users[reflect.TypeOf(instance)]++
-+	}
-+	return users
++// the process manager keeps one instance per mapped file, and one instance can
++// write entries of several interpreter types (a MultiInstance). Several instances
++// of one process can therefore write the same entry, for example after the
++// process executes another binary of the same kind. An entry is deleted only
++// when the last instance that wrote it deletes it, so an instance that detaches
++// does not remove data another instance still uses.
++//
++// Instances are identified by the file they were attached for, which is unique
++// per process. The zero value is ready to use.
++type procDataOwners struct {
++	mu     sync.Mutex
++	owners map[procDataKey]libpf.Set[util.OnDiskFileIdentifier]
 +}
 +
-+// handlerFor returns the eBPF handler to pass to the Detach of instance, which
-+// the caller must then detach. It records that instance no longer uses its
-+// process data, and returns a handler that keeps that data in place while
-+// another instance of the same interpreter still uses it.
-+func (u procDataUsers) handlerFor(ebpf interpreter.EbpfHandler,
-+	instance interpreter.Instance) interpreter.EbpfHandler {
-+	typ := reflect.TypeOf(instance)
-+	u[typ]--
-+	if u[typ] > 0 {
-+		return keepProcData{ebpf}
-+	}
-+	return ebpf
++// handler returns the eBPF handler to pass to the instance attached for file
++// owner in any call that may write or delete its process data.
++func (o *procDataOwners) handler(ebpf interpreter.EbpfHandler,
++	owner util.OnDiskFileIdentifier) interpreter.EbpfHandler {
++	return &ownedProcData{EbpfHandler: ebpf, owners: o, owner: owner}
 +}
 +
-+// keepProcData is an eBPF handler that leaves interpreter process data in place.
-+type keepProcData struct {
++// forgetPID drops the records of a process whose instances are all detached.
++func (o *procDataOwners) forgetPID(pid libpf.PID) {
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	for key := range o.owners {
++		if key.pid == pid {
++			delete(o.owners, key)
++		}
++	}
++}
++
++// add records that owner wrote the entry key.
++func (o *procDataOwners) add(key procDataKey, owner util.OnDiskFileIdentifier) {
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	if o.owners == nil {
++		o.owners = make(map[procDataKey]libpf.Set[util.OnDiskFileIdentifier])
++	}
++	set, ok := o.owners[key]
++	if !ok {
++		set = make(libpf.Set[util.OnDiskFileIdentifier])
++		o.owners[key] = set
++	}
++	set[owner] = libpf.Void{}
++}
++
++// release records that owner no longer uses the entry key, and reports whether
++// the entry must still be deleted from the eBPF maps: it must not while another
++// instance still uses it.
++func (o *procDataOwners) release(key procDataKey, owner util.OnDiskFileIdentifier) bool {
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	set, ok := o.owners[key]
++	if !ok {
++		// Nothing recorded for this entry: keep the previous behavior.
++		return true
++	}
++	delete(set, owner)
++	if len(set) > 0 {
++		return false
++	}
++	delete(o.owners, key)
++	return true
++}
++
++// ownedProcData is the eBPF handler of one instance. It records the process data
++// entries the instance writes and keeps an entry in place while another
++// instance still uses it.
++type ownedProcData struct {
 +	interpreter.EbpfHandler
++	owners *procDataOwners
++	owner  util.OnDiskFileIdentifier
 +}
 +
-+func (keepProcData) DeleteProcData(libpf.InterpreterType, libpf.PID) error {
++func (h *ownedProcData) UpdateProcData(typ libpf.InterpreterType, pid libpf.PID,
++	data unsafe.Pointer) error {
++	if err := h.EbpfHandler.UpdateProcData(typ, pid, data); err != nil {
++		return err
++	}
++	h.owners.add(procDataKey{typ, pid}, h.owner)
 +	return nil
++}
++
++func (h *ownedProcData) DeleteProcData(typ libpf.InterpreterType, pid libpf.PID) error {
++	if !h.owners.release(procDataKey{typ, pid}, h.owner) {
++		return nil
++	}
++	return h.EbpfHandler.DeleteProcData(typ, pid)
 +}
 diff --git a/processmanager/procdata_test.go b/processmanager/procdata_test.go
 new file mode 100644
-index 00000000..909df9d5
+index 00000000..63aacdeb
 --- /dev/null
 +++ b/processmanager/procdata_test.go
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,216 @@
 +// Copyright The OpenTelemetry Authors
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -96,11 +159,6 @@ index 00000000..909df9d5
 +	"go.opentelemetry.io/ebpf-profiler/times"
 +	"go.opentelemetry.io/ebpf-profiler/util"
 +)
-+
-+type procDataKey struct {
-+	typ libpf.InterpreterType
-+	pid libpf.PID
-+}
 +
 +// procDataEbpfHandler keeps interpreter process data per interpreter type and
 +// PID, like the eBPF maps, and fails to delete an entry that is not there.
@@ -124,101 +182,281 @@ index 00000000..909df9d5
 +	return nil
 +}
 +
-+// procDataInstance deletes its process data on Detach, like the interpreters that
-+// store per-process data in the eBPF maps, and records the error Detach returned.
-+type procDataInstance struct {
++// typedInstance writes the process data of one interpreter type on attach and
++// deletes it on Detach, like the interpreters that store per-process data in the
++// eBPF maps.
++type typedInstance struct {
 +	interpreter.InstanceStubs
-+	detachErr error
++	typ libpf.InterpreterType
 +}
 +
-+func (i *procDataInstance) Detach(ebpf interpreter.EbpfHandler, pid libpf.PID) error {
-+	i.detachErr = ebpf.DeleteProcData(libpf.Go, pid)
-+	return i.detachErr
++func (i *typedInstance) Detach(ebpf interpreter.EbpfHandler, pid libpf.PID) error {
++	return ebpf.DeleteProcData(i.typ, pid)
 +}
 +
-+func TestProcessRemovedInterpretersKeepsProcDataOfRemainingInstance(t *testing.T) {
++// newInstance returns an instance for one mapped file that writes the process
++// data of the given types: a plain instance for one type, and a MultiInstance,
++// as for a file several loaders matched, for more.
++func newInstance(types ...libpf.InterpreterType) interpreter.Instance {
++	if len(types) == 1 {
++		return &typedInstance{typ: types[0]}
++	}
++	instances := make([]interpreter.Instance, 0, len(types))
++	for _, typ := range types {
++		instances = append(instances, &typedInstance{typ: typ})
++	}
++	return interpreter.NewMultiInstance(instances)
++}
++
++func newProcDataTestManager(ebpf *detachErrors) *ProcessManager {
++	return &ProcessManager{
++		ebpf:                     ebpf,
++		interpreterTracerEnabled: true,
++		interpreters:             make(map[libpf.PID]map[util.OnDiskFileIdentifier]interpreter.Instance),
++		pidToProcessInfo:         make(map[libpf.PID]*processInfo),
++		exitEvents:               make(map[libpf.PID]times.KTime),
++	}
++}
++
++// attach registers instance for file oid of pid and writes its process data
++// through the handler the process manager gives to that instance, as Attach does.
++func attach(t *testing.T, pm *ProcessManager, pid libpf.PID, oid util.OnDiskFileIdentifier,
++	instance interpreter.Instance, types ...libpf.InterpreterType) {
++	t.Helper()
++	ebpf := pm.procData.handler(pm.ebpf, oid)
++	for _, typ := range types {
++		require.NoError(t, ebpf.UpdateProcData(typ, pid, nil))
++	}
++	pm.assignInterpreter(pid, oid, instance)
++}
++
++// removeAllBut detaches every instance of pid except those for the files in keep.
++func removeAllBut(pm *ProcessManager, pid libpf.PID, keep ...util.OnDiskFileIdentifier) {
++	valid := libpf.Set[util.OnDiskFileIdentifier]{}
++	for _, oid := range keep {
++		valid[oid] = libpf.Void{}
++	}
++	pm.processRemovedInterpreters(pid, valid)
++}
++
++var (
++	testPID = libpf.PID(123)
++	fileA   = util.OnDiskFileIdentifier{DeviceID: 1, InodeNum: 1}
++	fileB   = util.OnDiskFileIdentifier{DeviceID: 1, InodeNum: 2}
++)
++
++// detachErrors collects the errors that instances return from Detach.
++type detachErrors struct {
++	*procDataEbpfHandler
++	errs []error
++}
++
++func (d *detachErrors) DeleteProcData(typ libpf.InterpreterType, pid libpf.PID) error {
++	err := d.procDataEbpfHandler.DeleteProcData(typ, pid)
++	if err != nil {
++		d.errs = append(d.errs, err)
++	}
++	return err
++}
++
++func TestProcDataExecOfSameInterpreterKeepsNewData(t *testing.T) {
 +	require := require.New(t)
-+	pid := libpf.PID(123)
-+	oldOID := util.OnDiskFileIdentifier{DeviceID: 1, InodeNum: 1}
-+	newOID := util.OnDiskFileIdentifier{DeviceID: 1, InodeNum: 2}
++	maps := &procDataEbpfHandler{procData: map[procDataKey]bool{}}
++	ebpf := &detachErrors{procDataEbpfHandler: maps}
++	pm := newProcDataTestManager(ebpf)
++
 +	// The process executed another binary of the same interpreter: the new
 +	// instance attached and wrote the shared entry before the old one detaches.
-+	ebpf := &procDataEbpfHandler{procData: map[procDataKey]bool{{libpf.Go, pid}: true}}
-+	oldInstance, newInstance := &procDataInstance{}, &procDataInstance{}
-+	pm := &ProcessManager{
-+		ebpf:                     ebpf,
-+		interpreterTracerEnabled: true,
-+		interpreters: map[libpf.PID]map[util.OnDiskFileIdentifier]interpreter.Instance{
-+			pid: {oldOID: oldInstance, newOID: newInstance},
-+		},
-+	}
++	attach(t, pm, testPID, fileA, newInstance(libpf.Go), libpf.Go)
++	attach(t, pm, testPID, fileB, newInstance(libpf.Go), libpf.Go)
 +
-+	pm.processRemovedInterpreters(pid, libpf.Set[util.OnDiskFileIdentifier]{newOID: libpf.Void{}})
-+
-+	require.NoError(oldInstance.detachErr)
-+	require.True(ebpf.procData[procDataKey{libpf.Go, pid}],
++	removeAllBut(pm, testPID, fileB)
++	require.True(maps.procData[procDataKey{libpf.Go, testPID}],
 +		"the remaining instance lost its process data")
 +
-+	pm.processRemovedInterpreters(pid, libpf.Set[util.OnDiskFileIdentifier]{})
-+
-+	require.NoError(newInstance.detachErr)
-+	require.Empty(ebpf.procData)
++	removeAllBut(pm, testPID)
++	require.Empty(maps.procData)
++	require.Empty(ebpf.errs)
 +}
 +
-+func TestProcessPIDExitDetachesInstancesSharingProcData(t *testing.T) {
++func TestProcDataMultiInstanceAndPlainInstanceShareEntry(t *testing.T) {
 +	require := require.New(t)
-+	pid := libpf.PID(123)
-+	ebpf := &procDataEbpfHandler{procData: map[procDataKey]bool{{libpf.Go, pid}: true}}
-+	first, second := &procDataInstance{}, &procDataInstance{}
-+	pm := &ProcessManager{
-+		ebpf:                     ebpf,
-+		interpreterTracerEnabled: true,
-+		interpreters: map[libpf.PID]map[util.OnDiskFileIdentifier]interpreter.Instance{
-+			pid: {
-+				{DeviceID: 1, InodeNum: 1}: first,
-+				{DeviceID: 1, InodeNum: 2}: second,
-+			},
-+		},
-+		pidToProcessInfo: map[libpf.PID]*processInfo{pid: {}},
-+		exitEvents:       make(map[libpf.PID]times.KTime),
-+	}
++	maps := &procDataEbpfHandler{procData: map[procDataKey]bool{}}
++	ebpf := &detachErrors{procDataEbpfHandler: maps}
++	pm := newProcDataTestManager(ebpf)
 +
-+	pm.processPIDExit(pid)
++	// A file with Go and ThreadContext and a plain Go file write the same Go entry.
++	attach(t, pm, testPID, fileA, newInstance(libpf.Go, libpf.ThreadContext),
++		libpf.Go, libpf.ThreadContext)
++	attach(t, pm, testPID, fileB, newInstance(libpf.Go), libpf.Go)
 +
-+	require.NoError(first.detachErr)
-+	require.NoError(second.detachErr)
-+	require.Empty(ebpf.procData)
++	removeAllBut(pm, testPID, fileB)
++	require.True(maps.procData[procDataKey{libpf.Go, testPID}],
++		"the plain Go instance lost its process data")
++	require.False(maps.procData[procDataKey{libpf.ThreadContext, testPID}],
++		"ThreadContext data outlived the only instance that wrote it")
++
++	removeAllBut(pm, testPID)
++	require.Empty(maps.procData)
++	require.Empty(ebpf.errs)
++}
++
++func TestProcDataMultiInstancesWithDifferentTypes(t *testing.T) {
++	require := require.New(t)
++	maps := &procDataEbpfHandler{procData: map[procDataKey]bool{}}
++	ebpf := &detachErrors{procDataEbpfHandler: maps}
++	pm := newProcDataTestManager(ebpf)
++
++	// Two files that several loaders matched, sharing only ThreadContext.
++	attach(t, pm, testPID, fileA, newInstance(libpf.Go, libpf.ThreadContext),
++		libpf.Go, libpf.ThreadContext)
++	attach(t, pm, testPID, fileB, newInstance(libpf.ThreadContext, libpf.Perl),
++		libpf.ThreadContext, libpf.Perl)
++
++	removeAllBut(pm, testPID, fileB)
++	require.False(maps.procData[procDataKey{libpf.Go, testPID}],
++		"Go data outlived the only instance that wrote it")
++	require.True(maps.procData[procDataKey{libpf.ThreadContext, testPID}],
++		"the remaining instance lost its ThreadContext data")
++	require.True(maps.procData[procDataKey{libpf.Perl, testPID}])
++
++	removeAllBut(pm, testPID)
++	require.Empty(maps.procData)
++	require.Empty(ebpf.errs)
++}
++
++func TestProcDataRepeatedWritesByOneInstanceCountOnce(t *testing.T) {
++	require := require.New(t)
++	maps := &procDataEbpfHandler{procData: map[procDataKey]bool{}}
++	ebpf := &detachErrors{procDataEbpfHandler: maps}
++	pm := newProcDataTestManager(ebpf)
++
++	// Some interpreters write their entry again after attaching, for example when
++	// mappings or libc information change.
++	attach(t, pm, testPID, fileA, newInstance(libpf.Ruby), libpf.Ruby, libpf.Ruby)
++	require.NoError(pm.procData.handler(pm.ebpf, fileA).UpdateProcData(libpf.Ruby, testPID, nil))
++
++	removeAllBut(pm, testPID)
++	require.Empty(maps.procData, "repeated writes by one instance kept the entry")
++	require.Empty(ebpf.errs)
++}
++
++func TestProcDataProcessExitDetachesInstancesSharingEntry(t *testing.T) {
++	require := require.New(t)
++	maps := &procDataEbpfHandler{procData: map[procDataKey]bool{}}
++	ebpf := &detachErrors{procDataEbpfHandler: maps}
++	pm := newProcDataTestManager(ebpf)
++	pm.pidToProcessInfo[testPID] = &processInfo{}
++
++	attach(t, pm, testPID, fileA, newInstance(libpf.Go, libpf.ThreadContext),
++		libpf.Go, libpf.ThreadContext)
++	attach(t, pm, testPID, fileB, newInstance(libpf.Go), libpf.Go)
++
++	pm.processPIDExit(testPID)
++
++	require.Empty(maps.procData)
++	require.Empty(ebpf.errs)
++	require.Empty(pm.procData.owners, "process data records outlived the process")
 +}
 diff --git a/processmanager/processinfo.go b/processmanager/processinfo.go
-index b4f1838e..1c127ea4 100644
+index b4f1838e..d08ced20 100644
 --- a/processmanager/processinfo.go
 +++ b/processmanager/processinfo.go
-@@ -380,12 +380,13 @@ func (pm *ProcessManager) processRemovedInterpreters(pid libpf.PID,
- 	}
+@@ -100,8 +100,9 @@ func (pm *ProcessManager) assignLibcInfo(pid libpf.PID, libcInfo *libc.LibcInfo)
+ 	info.libcInfo = &newLibcInfo
  
- 	anonymousMappingsWanted := false
-+	users := newProcDataUsers(pm.interpreters[pid])
- 	for key, instance := range pm.interpreters[pid] {
- 		if _, ok := interpretersValid[key]; ok {
+ 	// Update the tsdInfo to interpreters that are already attached
+-	for _, instance := range pm.interpreters[pid] {
+-		if err := instance.UpdateLibcInfo(pm.ebpf, pid, newLibcInfo); err != nil {
++	for oid, instance := range pm.interpreters[pid] {
++		if err := instance.UpdateLibcInfo(pm.procData.handler(pm.ebpf, oid), pid,
++			newLibcInfo); err != nil {
+ 			log.Errorf("Failed to update PID %v LibcInfo: %v",
+ 				pid, err)
+ 		}
+@@ -210,10 +211,11 @@ func (pm *ProcessManager) handleNewInterpreter(pr process.Process, m *process.Ra
+ 	// Slow path: Interpreter detection or attachment needed
+ 	var instance interpreter.Instance
+ 	var err error
++	ebpf := pm.procData.handler(pm.ebpf, oid)
+ 	if ma, ok := data.(interpreter.MappingAttacher); ok && m != nil {
+-		instance, err = ma.AttachMapping(pm.ebpf, pr, m, bias, pr.GetRemoteMemory())
++		instance, err = ma.AttachMapping(ebpf, pr, m, bias, pr.GetRemoteMemory())
+ 	} else {
+-		instance, err = data.Attach(pm.ebpf, pid, bias, pr.GetRemoteMemory())
++		instance, err = data.Attach(ebpf, pid, bias, pr.GetRemoteMemory())
+ 	}
+ 	if err != nil {
+ 		return anonymousMappingsWanted, fmt.Errorf("failed to attach to %v in PID %v: %w",
+@@ -224,7 +226,7 @@ func (pm *ProcessManager) handleNewInterpreter(pr process.Process, m *process.Ra
+ 	pm.assignInterpreter(pid, oid, instance)
+ 
+ 	if libcInfo := pm.getLibcInfo(pid); libcInfo != nil {
+-		err = instance.UpdateLibcInfo(pm.ebpf, pid, *libcInfo)
++		err = instance.UpdateLibcInfo(pm.procData.handler(pm.ebpf, oid), pid, *libcInfo)
+ 		if err != nil {
+ 			log.Errorf("Failed to update PID %v LibcInfo: %v", pid, err)
+ 		}
+@@ -385,7 +387,7 @@ func (pm *ProcessManager) processRemovedInterpreters(pid libpf.PID,
  			anonymousMappingsWanted = anonymousMappingsWanted || instance.UsesAnonymousMappings()
  			continue
  		}
 -		if err := instance.Detach(pm.ebpf, pid); err != nil {
-+		if err := instance.Detach(users.handlerFor(pm.ebpf, instance), pid); err != nil {
++		if err := instance.Detach(pm.procData.handler(pm.ebpf, key), pid); err != nil {
  			log.Errorf("Failed to unload interpreter for PID %d: %v",
  				pid, err)
  		}
-@@ -1022,8 +1023,9 @@ func (pm *ProcessManager) processedUntil(watermark times.KTime) {
+@@ -396,6 +398,7 @@ func (pm *ProcessManager) processRemovedInterpreters(pid libpf.PID,
+ 		// There are no longer any mapped interpreters in the process, therefore we can
+ 		// remove the entry.
+ 		delete(pm.interpreters, pid)
++		pm.procData.forgetPID(pid)
+ 	}
+ 	return anonymousMappingsWanted
+ }
+@@ -854,8 +857,9 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+ 	pm.mu.Unlock()
+ 
+ 	// Synchronize all interpreters with updated mappings
+-	for _, instance := range interpreters {
+-		err := instance.SynchronizeMappings(pm.ebpf, pm.exeReporter, pr, interpreterMappings.mappings())
++	for oid, instance := range interpreters {
++		err := instance.SynchronizeMappings(pm.procData.handler(pm.ebpf, oid), pm.exeReporter,
++			pr, interpreterMappings.mappings())
+ 		if err != nil {
+ 			if alive, _ := isPIDLive(pid); alive {
+ 				log.Debugf("Failed to handle new anonymous mapping for PID %d: %v", pid, err)
+@@ -1022,15 +1026,15 @@ func (pm *ProcessManager) processedUntil(watermark times.KTime) {
  		delete(pm.pidToProcessInfo, pid)
  
  		// Detach all interpreters for this PID
-+		users := newProcDataUsers(pm.interpreters[pid])
- 		for _, instance := range pm.interpreters[pid] {
+-		for _, instance := range pm.interpreters[pid] {
 -			if err2 := instance.Detach(pm.ebpf, pid); err2 != nil {
-+			if err2 := instance.Detach(users.handlerFor(pm.ebpf, instance), pid); err2 != nil {
++		for oid, instance := range pm.interpreters[pid] {
++			if err2 := instance.Detach(pm.procData.handler(pm.ebpf, oid), pid); err2 != nil {
  				err = errors.Join(err,
  					fmt.Errorf("failed to handle interpreted process exit for PID %d: %v",
  						pid, err2))
--- 
-2.53.0
-
+ 			}
+ 		}
+ 		delete(pm.interpreters, pid)
+-
++		pm.procData.forgetPID(pid)
+ 		delete(pm.exitEvents, pid)
+ 		log.Debugf("PID %v exit latency %v ms", pid, (nowKTime-pidExitKTime)/1e6)
+ 	}
+diff --git a/processmanager/types.go b/processmanager/types.go
+index 5993ec38..b235ec9e 100644
+--- a/processmanager/types.go
++++ b/processmanager/types.go
+@@ -76,6 +76,10 @@ type ProcessManager struct {
+ 	// the unique on-disk identifier of the interpreter DSO.
+ 	interpreters map[libpf.PID]map[util.OnDiskFileIdentifier]interpreter.Instance
+ 
++	// procData records which instances wrote each entry of interpreter process
++	// data, so that an entry stays while an instance still uses it.
++	procData procDataOwners
++
+ 	// pidToProcessInfo keeps track of the executable memory mappings.
+ 	pidToProcessInfo map[libpf.PID]*processInfo
+ 
