@@ -60,7 +60,7 @@ The image builds a pinned upstream `main` commit, because upstream publishes ima
 
 Patches in `patches/parca-agent` apply to parca-agent. Patches in `patches/parca-agent/ebpf-profiler` then apply to a copy of the [parca-dev/opentelemetry-ebpf-profiler](https://github.com/parca-dev/opentelemetry-ebpf-profiler) module that parca-agent's `go.mod` pins, and `go.mod` then builds that copy.
 
-`0001` moves that pin to the head of [parca-dev/opentelemetry-ebpf-profiler#382](https://github.com/parca-dev/opentelemetry-ebpf-profiler/pull/382), which merges 160 upstream commits into Parca's profiler fork, including [open-telemetry/opentelemetry-ebpf-profiler#2221](https://github.com/open-telemetry/opentelemetry-ebpf-profiler/pull/2221). The `ebpf-profiler` patches are their pull requests rebased onto that head, with the eBPF blobs rebuilt by clang 17.0.6, so they differ from the pull request diffs where those touch the same lines as #382. `0004` is its pull request rebased onto `0003`, which adds a test at the same place.
+`0001` moves that pin to the merge of [parca-dev/opentelemetry-ebpf-profiler#382](https://github.com/parca-dev/opentelemetry-ebpf-profiler/pull/382) on the profiler fork's `main` (`9487926`), which brings in 160 upstream commits, including [open-telemetry/opentelemetry-ebpf-profiler#2221](https://github.com/open-telemetry/opentelemetry-ebpf-profiler/pull/2221). The `ebpf-profiler` patches are their pull requests' diffs against that `main`, with the eBPF blobs rebuilt by clang 17.0.6 for both architectures. `0004` is its pull request rebased onto `0003`, which adds a test at the same place.
 
 | Patch | Upstream | Fixes |
 | --- | --- | --- |
