@@ -22,7 +22,7 @@ aged out.
  4 files changed, 188 insertions(+), 128 deletions(-)
 
 diff --git a/interpreter/gpu/cuda.go b/interpreter/gpu/cuda.go
-index ed357d8..df756fa 100644
+index ed357d87..df756fad 100644
 --- a/interpreter/gpu/cuda.go
 +++ b/interpreter/gpu/cuda.go
 @@ -7,6 +7,7 @@ import (
@@ -389,7 +389,7 @@ index ed357d8..df756fa 100644
  	}
  	return out
 diff --git a/interpreter/gpu/cuda_test.go b/interpreter/gpu/cuda_test.go
-index 7669c02..d278551 100644
+index 7669c029..d2785519 100644
 --- a/interpreter/gpu/cuda_test.go
 +++ b/interpreter/gpu/cuda_test.go
 @@ -176,16 +176,15 @@ func TestAddTraceAndTimes(t *testing.T) {
@@ -481,7 +481,7 @@ index 7669c02..d278551 100644
 +	assert.Equal(t, uint64(400), finished[0].Meta.ContextValues[0])
 +}
 diff --git a/interpreter/gpu/export_test.go b/interpreter/gpu/export_test.go
-index 354b24e..fd73bcb 100644
+index 354b24ed..fd73bcb6 100644
 --- a/interpreter/gpu/export_test.go
 +++ b/interpreter/gpu/export_test.go
 @@ -5,16 +5,15 @@ package gpu
@@ -507,7 +507,7 @@ index 354b24e..fd73bcb 100644
  
  var testNamePtr uint64 = 0x1000
 diff --git a/interpreter/gpu/fixer_clear_test.go b/interpreter/gpu/fixer_clear_test.go
-index 1fa5528..0501415 100644
+index 1fa5528b..05014153 100644
 --- a/interpreter/gpu/fixer_clear_test.go
 +++ b/interpreter/gpu/fixer_clear_test.go
 @@ -9,6 +9,7 @@ import (

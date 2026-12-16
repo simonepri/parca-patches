@@ -26,7 +26,7 @@ PID namespace with exact translation.
  5 files changed, 146 insertions(+), 45 deletions(-)
 
 diff --git a/support/ebpf/cuda.ebpf.c b/support/ebpf/cuda.ebpf.c
-index ba11948..5db0820 100644
+index ba11948c..5db0820f 100644
 --- a/support/ebpf/cuda.ebpf.c
 +++ b/support/ebpf/cuda.ebpf.c
 @@ -9,15 +9,26 @@
@@ -24282,7 +24282,7 @@ z#1DB_`Qu+~U--(@eh?J>XKepgfBcT^N8Ub~zMNJ5cli28VUo{!`>%d}x@BU2zhs8=
 qpEzCoYqn!p8ob|c0Iv|+UuW^BBczIJb$|R!H=~Q8=P%q#A^qQ)VfD%Y
 
 diff --git a/test/cudaverify/cuda_verifier_test.go b/test/cudaverify/cuda_verifier_test.go
-index c1e3695..2a9970c 100644
+index c1e3695c..2a9970ca 100644
 --- a/test/cudaverify/cuda_verifier_test.go
 +++ b/test/cudaverify/cuda_verifier_test.go
 @@ -8,10 +8,13 @@ import (
@@ -24407,7 +24407,7 @@ index c1e3695..2a9970c 100644
 +	runEndToEnd(t, util.HasMultiUprobeSupport(), tracer.PIDNamespaceTranslationModeExact)
  }
 diff --git a/testutils/helpers.go b/testutils/helpers.go
-index 92bdba4..b509fec 100644
+index 92bdba41..b509fec2 100644
 --- a/testutils/helpers.go
 +++ b/testutils/helpers.go
 @@ -67,15 +67,17 @@ func StartTracer(ctx context.Context, t *testing.T, interpreters interpreterconf
