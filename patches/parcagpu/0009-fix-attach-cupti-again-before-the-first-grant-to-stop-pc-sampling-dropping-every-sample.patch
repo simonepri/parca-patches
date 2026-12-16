@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Mon, 14 Dec 2026 21:29:51 +0000
+Date: Wed, 16 Dec 2026 09:30:03 +0000
 Subject: [PATCH] fix: attach CUPTI again before the first grant to sample
  earlier modules
 
@@ -33,17 +33,17 @@ or a constant, and drop the register pin on signedCbid that worked around the
 same problem for one argument.
 ---
  CMakeLists.txt                 |   7 ++
- src/cupti.cpp                  | 212 ++++++++++++++++++++++++++-------
+ src/cupti.cpp                  | 216 +++++++++++++++++++++++++--------
  src/pc_gate.cpp                |  28 ++++-
  src/pc_gate.h                  |   7 ++
  src/pc_sampling.cpp            |  78 +++++++++++-
  src/pc_sampling.h              |  44 +++++++
- test/agentctl/agentctl_test.go |  60 +++++++++-
+ test/agentctl/agentctl_test.go |  60 ++++++++-
  test/mock_cupti.c              |  43 ++++++-
- 8 files changed, 426 insertions(+), 53 deletions(-)
+ 8 files changed, 428 insertions(+), 55 deletions(-)
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 36b6066..c4249ea 100644
+index c0b873b..8cf7c8b 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -71,6 +71,13 @@ include_directories(
@@ -61,7 +61,7 @@ index 36b6066..c4249ea 100644
      OUTPUT ${GENERATED_DIR}/probes.h
      COMMAND ${DTRACE} -h -s ${CMAKE_CURRENT_SOURCE_DIR}/src/probes.d
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index 0d368fe..6b54c42 100644
+index 94dbba0..e8c69f3 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -717,9 +717,6 @@ static void blockingExit(CUpti_CallbackDomain domain, CUpti_CallbackId cbid,
@@ -74,12 +74,14 @@ index 0d368fe..6b54c42 100644
    PARCAGPU_CUDA_BLOCKING_CALL(startNs, endNs, signedCbid, deviceId, weight);
  }
  
-@@ -1115,47 +1112,18 @@ public:
+@@ -1115,49 +1112,18 @@ public:
        return false;
      }
  
--    // Enable runtime and driver API callbacks (using Proton's utilities)
--    proton::setRuntimeCallbacks(subscriber, /*enable=*/true);
+-    // Driver API launch callbacks only. A runtime launch makes a driver
+-    // launch with the same correlation ID, so the driver callbacks see every
+-    // launch; runtime launch callbacks as well would double the callbacks,
+-    // and CUPTI's cost, on each one.
 -    proton::setLaunchCallbacks(subscriber, /*enable=*/true);
      // PC sampling asked for by the environment: armed now, before the first
      // callback, so that the gate counts every driver call. Under the agent it
@@ -126,15 +128,17 @@ index 0d368fe..6b54c42 100644
  
      // NVTX goes through our own injection (nvtx_injection.cpp), not CUPTI.
      // Point NVTX clients that haven't initialized yet at this library.
-@@ -1204,6 +1172,50 @@ public:
+@@ -1206,6 +1172,52 @@ public:
      return true;
    }
  
 +  // Enables the callbacks parcagpu uses on `subscriber`; at initialization,
 +  // and again when CUPTI attaches again (resubscribe).
 +  void enableCallbacks() {
-+    // Enable runtime and driver API callbacks (using Proton's utilities)
-+    proton::setRuntimeCallbacks(subscriber, /*enable=*/true);
++    // Driver API launch callbacks only. A runtime launch makes a driver
++    // launch with the same correlation ID, so the driver callbacks see every
++    // launch; runtime launch callbacks as well would double the callbacks,
++    // and CUPTI's cost, on each one.
 +    proton::setLaunchCallbacks(subscriber, /*enable=*/true);
 +    // Every driver API call, for the PC sampling gate, once armed.
 +    if (pcArmed.load(std::memory_order_acquire))
@@ -177,7 +181,7 @@ index 0d368fe..6b54c42 100644
    void cleanup() {
      if (!initialized.exchange(false)) {
        return; // Already cleaned up
-@@ -1361,10 +1373,11 @@ private:
+@@ -1362,10 +1374,11 @@ private:
      loadNvperf();
      parcagpu::gate::setOverdueHandler(closeOverdueWindow);
      parcagpu::gate::enable();
@@ -192,7 +196,7 @@ index 0d368fe..6b54c42 100644
      PLOG_INFO(kLogComponent, "PC sampling armed%s",
                pcSampling.envSampling ? "" : ": the agent granted a device");
    }
-@@ -1374,6 +1387,10 @@ private:
+@@ -1375,6 +1388,10 @@ private:
    // callback (environment), arming and readiness are immediate.
    static void releaseTick() {
      auto &p = instance();
@@ -203,7 +207,7 @@ index 0d368fe..6b54c42 100644
      if (!p.pcArmed.load(std::memory_order_acquire)) {
        if (!p.pcArmRequested.load(std::memory_order_acquire))
          return;
-@@ -1393,6 +1410,93 @@ private:
+@@ -1394,6 +1411,93 @@ private:
    bool pcSamplingReady() const {
      return pcReady.load(std::memory_order_acquire);
    }
@@ -297,7 +301,7 @@ index 0d368fe..6b54c42 100644
    bool kernelActivityEnabled = false; // CONCURRENT_KERNEL activity
  
    // One record saying what parcagpu does in this process, so an agent log
-@@ -1443,10 +1547,16 @@ private:
+@@ -1444,10 +1548,16 @@ private:
        return;
      static std::mutex mu;
      std::lock_guard<std::mutex> lock(mu);
@@ -316,7 +320,7 @@ index 0d368fe..6b54c42 100644
                                                          cb.domain, cb.cbid);
            r != CUPTI_SUCCESS) {
          PLOG_WARN(r, kLogComponent,
-@@ -1455,8 +1565,6 @@ private:
+@@ -1456,8 +1566,6 @@ private:
                    cb.domain, cb.cbid, cuptiResultName(r), r);
        }
      }
@@ -325,7 +329,7 @@ index 0d368fe..6b54c42 100644
    }
    CUpti_SubscriberHandle subscriber = nullptr;
  
-@@ -1469,6 +1577,13 @@ private:
+@@ -1470,6 +1578,13 @@ private:
    // False (retried) while a stream capture is in progress.
    static bool applyAgentConfig(const std::function<void()> &commit) {
      auto &p = CuptiProfiler::instance();
@@ -339,7 +343,7 @@ index 0d368fe..6b54c42 100644
      bool done;
      {
        PCTransition transition;
-@@ -1776,6 +1891,7 @@ private:
+@@ -1777,6 +1892,7 @@ private:
  
    static void callbackHandler(void *userdata, CUpti_CallbackDomain domain,
                                CUpti_CallbackId cbid, const void *cbdata_void) {
@@ -347,7 +351,7 @@ index 0d368fe..6b54c42 100644
      struct InFlight {
        InFlight() {
          t_callbacksInFlight++;
-@@ -1848,6 +1964,7 @@ private:
+@@ -1849,6 +1965,7 @@ private:
                         modData->pCubin, modData->cubinSize);
              profiler.pcSampling.loadModule(modData->pCubin, modData->cubinSize,
                                             currentModuleLoadPath());
@@ -355,7 +359,7 @@ index 0d368fe..6b54c42 100644
            }
            break;
          }
-@@ -1882,6 +1999,7 @@ private:
+@@ -1883,6 +2000,7 @@ private:
            // Inside the driver, with the context no longer in use.
            parcagpu::gate::Bypass bypass;
            profiler.pcSampling.finalize(ctx);
@@ -363,7 +367,7 @@ index 0d368fe..6b54c42 100644
            break;
          }
          default:
-@@ -2012,9 +2130,11 @@ private:
+@@ -2008,9 +2126,11 @@ private:
                  // Under the agent, its window and gap set the duty cycle (per
                  // context, in start()); else the dice roll, steered by the
                  // rate controller.
@@ -453,7 +457,7 @@ index 853de2b..43f582a 100644
  // gate for at most kOverdueCloseTimeoutNs, without backoff; true if it did.
  // Called from a waiting thread at its ENTER, with no gate lock held.
 diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
-index 74a7736..e587035 100644
+index cea3eda..db7cba3 100644
 --- a/src/pc_sampling.cpp
 +++ b/src/pc_sampling.cpp
 @@ -908,6 +908,7 @@ void PCSampling::prepare(CUcontext context, uint32_t factor,
@@ -552,7 +556,7 @@ index 74a7736..e587035 100644
    // Contexts set up for PC sampling (sampling or not) that the agent no
    // longer allows.
    std::vector<CUcontext> enabled;
-@@ -1484,6 +1555,7 @@ void PCSampling::unloadModule(const char *cubin, size_t cubinSize) {
+@@ -1499,6 +1570,7 @@ void PCSampling::unloadModule(const char *cubin, size_t cubinSize) {
                                            return r.crc == cubinCrc;
                                          }),
                           loadedCubins.end());
@@ -561,7 +565,7 @@ index 74a7736..e587035 100644
    }
  }
 diff --git a/src/pc_sampling.h b/src/pc_sampling.h
-index 6db4a18..d2a5e0c 100644
+index 29fb1d2..bbe4a5a 100644
 --- a/src/pc_sampling.h
 +++ b/src/pc_sampling.h
 @@ -137,6 +137,35 @@ public:
@@ -626,7 +630,7 @@ index 6db4a18..d2a5e0c 100644
    // Contexts currently sampling (between a successful start and its stop).
    // Protected by pcSamplingMutex; numSampling mirrors its size so the
    // per-callback isSampling() check skips the lock when nothing samples.
-@@ -267,6 +308,9 @@ private:
+@@ -270,6 +311,9 @@ private:
      std::vector<const char *> copies;
    };
    std::vector<CubinRef> loadedCubins;
@@ -799,3 +803,6 @@ index a8b528b..96d21de 100644
    if (__in_context_created)
      __atomic_fetch_add(&__pc_enables_in_context_created, 1, __ATOMIC_RELAXED);
    fprintf(stderr, "[MOCK_CUPTI] cuptiPCSamplingEnable()\n");
+-- 
+2.53.0
+

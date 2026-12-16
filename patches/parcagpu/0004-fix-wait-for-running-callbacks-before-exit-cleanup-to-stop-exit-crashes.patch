@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Fri, 11 Dec 2026 08:47:48 +0000
+Date: Wed, 16 Dec 2026 09:29:53 +0000
 Subject: [PATCH] fix: wait for running callbacks before exit cleanup tears
  down
 
@@ -28,7 +28,7 @@ running cleanup() is not waited for.
  create mode 100644 test/test_exit_callbacks.c
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index a2505bc..cd6b683 100644
+index ac0eb76..dfc1aa3 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -239,6 +239,25 @@ if(BUILD_TESTS)
@@ -57,7 +57,7 @@ index a2505bc..cd6b683 100644
      # Create libcuda.so.1 symlink for test (Proton expects libcuda.so.1)
      add_custom_command(TARGET cuda_mock POST_BUILD
          COMMAND ${CMAKE_COMMAND} -E create_symlink
-@@ -462,6 +481,8 @@ if(BUILD_TESTS)
+@@ -463,6 +482,8 @@ if(BUILD_TESTS)
          COMMAND ${PARCAGPU_TEST_BIN}/test_fork_exit ${PARCAGPU_TEST_LIB})
      parcagpu_test(cubin-reload LABELS mock
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-cubin-reload.sh)
@@ -67,7 +67,7 @@ index a2505bc..cd6b683 100644
      if(GO_EXECUTABLE)
          add_test(NAME agent-ctl COMMAND ${GO_EXECUTABLE} test -count=1 ./...
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index 3c1a9a7..02302f3 100644
+index 2aeebf7..991fb28 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -244,6 +244,17 @@ static PCRateController g_pcController;
@@ -112,7 +112,7 @@ index 3c1a9a7..02302f3 100644
  // Callback work that only needs to happen now and then: re-emitting metadata
  // (stall reasons, cubins, GPU config, devices) to a consumer that attached,
  // or as a periodic refresh; logging a kernel_stats state change; replaying
-@@ -1082,6 +1110,8 @@ public:
+@@ -1084,6 +1112,8 @@ public:
      if (getpid() != initPid)
        return;
  
@@ -121,7 +121,7 @@ index 3c1a9a7..02302f3 100644
      PLOG_DEBUG(kLogComponent, "Cleanup started");
  
      parcagpu::agentCtlShutdown();
-@@ -1121,6 +1151,11 @@ public:
+@@ -1122,6 +1152,11 @@ public:
              CUPTI_CBID_RESOURCE_CONTEXT_CREATED);
        }
      }
@@ -133,7 +133,7 @@ index 3c1a9a7..02302f3 100644
      // Flush this thread's pending NVTX batch; other live threads drain
      // via the pthread_key destructor on their own exit.
      parcagpu::nvtx::flushCurrentThread();
-@@ -1592,6 +1627,16 @@ private:
+@@ -1593,6 +1628,16 @@ private:
  
    static void callbackHandler(void *userdata, CUpti_CallbackDomain domain,
                                CUpti_CallbackId cbid, const void *cbdata_void) {
@@ -150,7 +150,7 @@ index 3c1a9a7..02302f3 100644
      // libcupti invokes us from contexts whose callers weren't built with
      // C++ EH support, so any uncaught throw aborts the process. Treat the
      // whole body as untrusted and swallow exceptions at the boundary.
-@@ -1617,8 +1662,10 @@ private:
+@@ -1618,8 +1663,10 @@ private:
        }
      }
      // A driver call parcagpu made itself, from this handler or the release
@@ -320,3 +320,6 @@ index 0000000..da49a5c
 +  }
 +  exit(0);
 +}
+-- 
+2.53.0
+

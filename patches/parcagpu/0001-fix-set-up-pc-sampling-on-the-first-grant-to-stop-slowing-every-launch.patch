@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Wed, 9 Dec 2026 23:41:10 +0000
+Date: Wed, 16 Dec 2026 09:29:05 +0000
 Subject: [PATCH] fix: set up PC sampling only when the agent first grants a
  device
 
@@ -31,10 +31,10 @@ PC sampling needs metadata for modules loaded before the grant.
  6 files changed, 156 insertions(+), 25 deletions(-)
 
 diff --git a/README.md b/README.md
-index 5b4783b..3101b95 100644
+index 18f008e..7a68514 100644
 --- a/README.md
 +++ b/README.md
-@@ -225,7 +225,10 @@ are no PC sampling state changes while any thread captures:
+@@ -226,7 +226,10 @@ are no PC sampling state changes while any thread captures:
  window, and agent configurations that must wait are retried.
  
  The cost: each window stalls other threads for 50-300 ms, gate or no gate. That
@@ -106,7 +106,7 @@ index da6acc6..7ad59b9 100644
  // Stops the release thread. Call before tearing down.
  void agentCtlShutdown();
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index 15400d8..c1ec46b 100644
+index e2c0a11..578e06d 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -897,7 +897,6 @@ public:
@@ -117,9 +117,9 @@ index 15400d8..c1ec46b 100644
        PLOG_DEBUG(kLogComponent, "PC sampling enabled (serialized mode)");
      } else {
        PLOG_DEBUG(kLogComponent,
-@@ -925,15 +924,14 @@ public:
-     // Enable runtime and driver API callbacks (using Proton's utilities)
-     proton::setRuntimeCallbacks(subscriber, /*enable=*/true);
+@@ -927,15 +926,14 @@ public:
+     // launch; runtime launch callbacks as well would double the callbacks,
+     // and CUPTI's cost, on each one.
      proton::setLaunchCallbacks(subscriber, /*enable=*/true);
 -    // Where PC sampling may run, every driver API call passes through the
 -    // gate (pc_gate.h), so that it can change state with no other thread in
@@ -140,7 +140,7 @@ index 15400d8..c1ec46b 100644
      }
  
      // Driver-API graph launches (cuGraphLaunch/_ptsz); not covered by
-@@ -996,7 +994,7 @@ public:
+@@ -998,7 +996,7 @@ public:
      if (kernelActivityEnabled)
        setFlushPeriod();
  
@@ -149,16 +149,16 @@ index 15400d8..c1ec46b 100644
  
      logStartup();
      return true;
-@@ -1024,7 +1022,7 @@ public:
+@@ -1025,7 +1023,7 @@ public:
+     // Disable all callbacks
      if (subscriber) {
-       proton::setRuntimeCallbacks(subscriber, /*enable=*/false);
        proton::setLaunchCallbacks(subscriber, /*enable=*/false);
 -      if (pcSamplingEnabled)
 +      if (pcArmed.load(std::memory_order_acquire))
          proton::cupti::enableDomain<false>(0, subscriber,
                                             CUPTI_CB_DOMAIN_DRIVER_API);
        // Mirror the graph-launch callbacks enabled in init().
-@@ -1086,7 +1084,69 @@ public:
+@@ -1087,7 +1085,69 @@ public:
  private:
    std::atomic<bool> initialized{false};
    pid_t initPid = 0; // the process that set CUPTI up; see cleanup()
@@ -228,7 +228,7 @@ index 15400d8..c1ec46b 100644
    bool kernelActivityEnabled = false; // CONCURRENT_KERNEL activity
  
    // One record saying what parcagpu does in this process, so an agent log
-@@ -1105,7 +1165,8 @@ private:
+@@ -1106,7 +1166,8 @@ private:
                kernelActivityEnabled ? "on" : "off",
                !pcSamplingEnabled       ? "off"
                : pcSampling.envSampling ? "on (environment)"
@@ -238,7 +238,7 @@ index 15400d8..c1ec46b 100644
                g_eagerRateLimit.load(std::memory_order_relaxed),
                g_graphRateLimit.load(std::memory_order_relaxed),
                parcagpu::agentCtlReady() ? "ready" : "unavailable");
-@@ -1158,13 +1219,19 @@ private:
+@@ -1159,13 +1220,19 @@ private:
  
    // False (retried) while a stream capture is in progress.
    static bool applyAgentConfig(const std::function<void()> &commit) {
@@ -260,7 +260,7 @@ index 15400d8..c1ec46b 100644
      return done;
    }
  
-@@ -1201,7 +1268,7 @@ private:
+@@ -1202,7 +1269,7 @@ private:
    static void beforeCapture() {
      g_streamCaptures.fetch_add(1);
      auto &profiler = instance();
@@ -269,16 +269,16 @@ index 15400d8..c1ec46b 100644
        return;
      const uint64_t start = nowNs();
      while (g_pcTransitions.load() > 0 && nowNs() - start < kCaptureWaitNs) {
-@@ -1604,7 +1671,7 @@ private:
-           else if (domain == CUPTI_CB_DOMAIN_RUNTIME_API)
-             runtimeEnterCorrelationId = correlationId;
+@@ -1603,7 +1670,7 @@ private:
+           else
+             launchCorrelationId = correlationId;
  
 -          if (profiler.pcSamplingEnabled) {
 +          if (profiler.pcSamplingReady()) {
              // Sample if the agent's configuration grants this context's
              // device, or with no agent configuration if the environment asks.
              const AgentConfig cfg = agentCtlConfig();
-@@ -1668,7 +1735,7 @@ private:
+@@ -1667,7 +1734,7 @@ private:
          // kernel boundaries. Any thread does this, not just the one that
          // opened the window; while the gate holds the others back, one
          // waiting for an overdue window closes it (closeOverdueWindow).
@@ -347,7 +347,7 @@ index 164bdcb..83f20a6 100644
  func TestDutyCycle(t *testing.T) {
  	// No env sampling: the dice would open ~nothing.
 diff --git a/test/mock_cupti.c b/test/mock_cupti.c
-index 7cb5fd0..fb9685b 100644
+index a7e833a..9d63273 100644
 --- a/test/mock_cupti.c
 +++ b/test/mock_cupti.c
 @@ -66,6 +66,8 @@ static size_t __enabled_cb_count = 0;
@@ -368,7 +368,7 @@ index 7cb5fd0..fb9685b 100644
    return CUPTI_SUCCESS;
  }
  
-@@ -312,11 +316,19 @@ static int __pc_enables_in_context_created;
+@@ -316,11 +320,19 @@ static int __pc_enables_in_context_created;
  // (0..MOCK_MAX_CTX), uint32 [2i] = sampling now, [2i+1] = starts so far;
  // then bad starts, bad stops, and cuptiGetContextId calls; then, per context
  // index, whether PC sampling is enabled; then, per context index, the
@@ -390,3 +390,6 @@ index 7cb5fd0..fb9685b 100644
  
  static void __pc_state_enabled(CUcontext ctx, uint32_t on);
  
+-- 
+2.53.0
+

@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Mon, 14 Dec 2026 00:01:56 +0000
+Date: Wed, 16 Dec 2026 09:29:53 +0000
 Subject: [PATCH] fix: disable PC sampling and run cleanup first at exit
 
 With PC sampling on, a process that exits while other threads launch
@@ -55,7 +55,7 @@ cleanup wait runs out, then left enabled, and cleanup goes on.
  create mode 100644 test/test_exit_pc_sampling.c
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index cd6b683..94e0834 100644
+index dfc1aa3..bf5f3c7 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -130,6 +130,7 @@ add_library(parcagpucupti SHARED
@@ -91,7 +91,7 @@ index cd6b683..94e0834 100644
      # Create libcuda.so.1 symlink for test (Proton expects libcuda.so.1)
      add_custom_command(TARGET cuda_mock POST_BUILD
          COMMAND ${CMAKE_COMMAND} -E create_symlink
-@@ -483,6 +502,11 @@ if(BUILD_TESTS)
+@@ -484,6 +503,11 @@ if(BUILD_TESTS)
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-cubin-reload.sh)
      parcagpu_test(exit-callbacks LABELS mock TIMEOUT 30
          COMMAND ${PARCAGPU_TEST_BIN}/test_exit_callbacks ${PARCAGPU_TEST_LIB})
@@ -104,7 +104,7 @@ index cd6b683..94e0834 100644
      if(GO_EXECUTABLE)
          add_test(NAME agent-ctl COMMAND ${GO_EXECUTABLE} test -count=1 ./...
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index 02302f3..a53dcf5 100644
+index 991fb28..8727dc4 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -37,6 +37,7 @@
@@ -156,7 +156,7 @@ index 02302f3..a53dcf5 100644
  static void loadNvperf() {
    using Cupti = proton::cupti::ExternLibCupti;
    char dir[PATH_MAX];
-@@ -1110,12 +1138,45 @@ public:
+@@ -1112,12 +1140,45 @@ public:
      if (getpid() != initPid)
        return;
  
@@ -204,7 +204,7 @@ index 02302f3..a53dcf5 100644
      // PC sampling data is drained in finalize() during CONTEXT_DESTROY_STARTING
      // when the CUDA context is still valid. By the time cleanup() runs, the
      // context may already be dead, so we don't drain here.
-@@ -1846,6 +1907,7 @@ private:
+@@ -1842,6 +1903,7 @@ private:
                                              cfg.active ? cfg.factor : 0,
                                              cfg.active ? cfg.hwBufferMB : 0,
                                              agentCtlGeneration(), cfg.active);
@@ -212,7 +212,7 @@ index 02302f3..a53dcf5 100644
                  // Under the agent, its window and gap set the duty cycle (per
                  // context, in start()); else the dice roll, steered by the
                  // rate controller.
-@@ -2033,6 +2095,16 @@ private:
+@@ -1995,6 +2057,16 @@ private:
    }
  };
  
@@ -229,7 +229,7 @@ index 02302f3..a53dcf5 100644
  } // namespace parcagpu
  
  // CUPTI initialization function required for CUDA_INJECTION64_PATH.
-@@ -2046,15 +2118,8 @@ extern "C" int InitializeInjection(void) {
+@@ -2008,15 +2080,8 @@ extern "C" int InitializeInjection(void) {
        parcagpu::log::startPoller(); // replay the failure to a late agent
        return 0; // Return 0 on failure, but don't break injection
      }
@@ -248,7 +248,7 @@ index 02302f3..a53dcf5 100644
    } catch (const std::exception &e) {
      PLOG_ERROR(0, kLogComponent,
 diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
-index b416223..74a7736 100644
+index 211abe9..cea3eda 100644
 --- a/src/pc_sampling.cpp
 +++ b/src/pc_sampling.cpp
 @@ -1005,6 +1005,35 @@ bool PCSampling::applyAgentConfig(const std::function<void()> &commit) {
@@ -288,7 +288,7 @@ index b416223..74a7736 100644
    std::vector<CUcontext> stopped;
    for (auto it = samplingContexts.begin(); it != samplingContexts.end();) {
 diff --git a/src/pc_sampling.h b/src/pc_sampling.h
-index 1120963..6db4a18 100644
+index ad59c51..29fb1d2 100644
 --- a/src/pc_sampling.h
 +++ b/src/pc_sampling.h
 @@ -145,6 +145,11 @@ public:
@@ -636,3 +636,6 @@ index 0000000..5f8090d
 +  }
 +  exit(0);
 +}
+-- 
+2.53.0
+
