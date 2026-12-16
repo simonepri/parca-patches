@@ -1,0 +1,402 @@
+From 1bcd1e9576ac75286239e6b0709264fdd4ad27fa Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:31:34 +0000
+Subject: [PATCH] reporter: let relabel rules act per profile type
+
+Relabeling decided once per process, so a rule that dropped a process
+dropped every kind of sample from it. A workload could not opt out of CPU
+sampling and keep its GPU kernel samples, or the reverse.
+
+Expose the sample's profile type to relabel rules as __meta_profile_type.
+When a rule reads it, the resolver caches the providers' output per PID and
+the relabelled result per PID and profile type, so the providers still run
+once per process. Configurations that don't read the label keep the single
+per-process cache and decision.
+---
+ README.md                                  |  13 +++
+ reporter/labeler.go                        |   2 +-
+ reporter/labeler_test.go                   |  30 +++++
+ reporter/processlabels/profiletype_test.go | 101 ++++++++++++++++
+ reporter/processlabels/resolver.go         | 130 ++++++++++++++++++---
+ 5 files changed, 261 insertions(+), 15 deletions(-)
+ create mode 100644 reporter/processlabels/profiletype_test.go
+
+diff --git a/README.md b/README.md
+index 91c25d91..562681a9 100644
+--- a/README.md
++++ b/README.md
+@@ -450,6 +450,19 @@ Using relabeling the following labels can be attached to profiles:
+ * `__meta_containerd_container_labelpresent_*`: Whether the label `*` of the container the process is running in is present.
+ * `__meta_containerd_pod_name`: The name of the pod the process is running in.
+ * `__meta_lxc_container_id`: The ID of the container the process is running in.
++* `__meta_profile_type`: The profile type of the sample, named by its sample type: `samples` (on-CPU), `off_cpu`, `events` (probes), `gpu_kernel_time`, `gpu_pcsample` or `cuda_blocking_time`. It is empty for memory profiles. Rules that read it are evaluated per profile type instead of once per process, so they can drop one kind of sample and keep the rest.
++
++For example, this rule stops CPU and off-CPU sampling of pods labeled `cpu-profiling: "false"` while keeping their GPU kernel samples:
++
++```yaml
++relabel_configs:
++  - source_labels: [__meta_kubernetes_pod_label_cpu_profiling, __meta_profile_type]
++    separator: ;
++    regex: false;(samples|off_cpu)
++    action: drop
++```
++
++Without such a rule, relabeling decides once per process and a dropped process reports nothing.
+ 
+ ### Example configurations
+ 
+diff --git a/reporter/labeler.go b/reporter/labeler.go
+index 2dcfb143..c1332ada 100644
+--- a/reporter/labeler.go
++++ b/reporter/labeler.go
+@@ -111,7 +111,7 @@ func (l *processLabeler) SetOOMState(s *oomprof.State) {
+ }
+ 
+ func (l *processLabeler) labelsForTID(tid, pid libpf.PID, comm libpf.Comm, cpu uint32, profileType *samples.TypeMetadata, envVars map[libpf.String]libpf.String) labelRetrievalResult {
+-	resolved := l.resolver.Resolve(context.TODO(), pid, func(lb *labels.Builder) {
++	resolved := l.resolver.ResolveType(context.TODO(), pid, profileTypeName(profileType), func(lb *labels.Builder) {
+ 		if len(l.resolver.RelabelConfigs()) > 0 {
+ 			for k, v := range envVars {
+ 				lb.Set("__meta_env_var_"+k.String(), v.String())
+diff --git a/reporter/labeler_test.go b/reporter/labeler_test.go
+index 83ef405b..eed24a8f 100644
+--- a/reporter/labeler_test.go
++++ b/reporter/labeler_test.go
+@@ -8,7 +8,9 @@ import (
+ 	"github.com/prometheus/common/model"
+ 	"github.com/prometheus/prometheus/model/relabel"
+ 	"github.com/stretchr/testify/require"
++	"go.opentelemetry.io/ebpf-profiler/interpreter/gpu"
+ 	"go.opentelemetry.io/ebpf-profiler/libpf"
++	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
+ 
+ 	"github.com/parca-dev/parca-agent/reporter/metadata"
+ 	"github.com/parca-dev/parca-agent/reporter/processlabels"
+@@ -185,3 +187,31 @@ func TestLabelsForTID_DroppedProcessHasNoLabels(t *testing.T) {
+ 	require.False(t, res.keep, "relabeling must drop this process")
+ 	require.Empty(t, res.sample, "a dropped process must not accrue sample labels")
+ }
++
++// TestLabelsForTID_ProfileTypeRelabel checks that a rule reading the profile
++// type drops one kind of sample from a process and keeps the others.
++func TestLabelsForTID_ProfileTypeRelabel(t *testing.T) {
++	l := newTestLabeler(t)
++	l.resolver = newTestResolver(t, "test-node", []*relabel.Config{{
++		Action:       relabel.Drop,
++		SourceLabels: model.LabelNames{"node", processlabels.ProfileTypeLabel},
++		Separator:    ";",
++		Regex:        relabel.MustNewRegexp("test-node;(samples|off_cpu)"),
++	}})
++	comm := libpf.NewCommFromString("trainer")
++
++	for _, tc := range []struct {
++		name string
++		typ  *samples.TypeMetadata
++		keep bool
++	}{
++		{"cpu", testProfileTypeSampling, false},
++		{"off-cpu", testProfileTypeOffCPU, false},
++		{"cuda", gpu.ProfileTypeCuda, true},
++		{"probe", testProfileTypeProbe, true},
++		{"memory", nil, true},
++	} {
++		res := l.labelsForTID(libpf.PID(1234), libpf.PID(1000), comm, 0, tc.typ, nil)
++		require.Equal(t, tc.keep, res.keep, tc.name)
++	}
++}
+diff --git a/reporter/processlabels/profiletype_test.go b/reporter/processlabels/profiletype_test.go
+new file mode 100644
+index 00000000..44e1b342
+--- /dev/null
++++ b/reporter/processlabels/profiletype_test.go
+@@ -0,0 +1,101 @@
++// Copyright 2026 The Parca Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package processlabels
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/prometheus/common/model"
++	"github.com/prometheus/prometheus/model/labels"
++	"github.com/prometheus/prometheus/model/relabel"
++	"github.com/stretchr/testify/require"
++	"go.opentelemetry.io/ebpf-profiler/libpf"
++
++	"github.com/parca-dev/parca-agent/reporter/metadata"
++)
++
++// podLabelProvider stands in for pod discovery and counts its calls.
++type podLabelProvider struct{ calls int }
++
++func (p *podLabelProvider) AddMetadata(_ context.Context, _ libpf.PID, lb *labels.Builder) bool {
++	p.calls++
++	lb.Set("__meta_kubernetes_pod_label_cpu_profiling", "false")
++	return true
++}
++
++func newTestResolver(t *testing.T, rules []*relabel.Config) (*Resolver, *podLabelProvider) {
++	t.Helper()
++	p := &podLabelProvider{}
++	r, err := New(Config{
++		CacheSize:      16,
++		LabelTTL:       time.Minute,
++		NodeName:       "node-1",
++		RelabelConfigs: rules,
++		Providers:      []metadata.MetadataProvider{p},
++	})
++	require.NoError(t, err)
++	return r, p
++}
++
++func TestResolveTypeDropsOnlyMatchingProfileType(t *testing.T) {
++	r, p := newTestResolver(t, []*relabel.Config{{
++		Action:       relabel.Drop,
++		SourceLabels: model.LabelNames{"__meta_kubernetes_pod_label_cpu_profiling", ProfileTypeLabel},
++		Separator:    ";",
++		Regex:        relabel.MustNewRegexp("false;(samples|off_cpu)"),
++	}})
++	ctx := context.Background()
++
++	require.False(t, r.ResolveType(ctx, 7, "samples", nil).Keep)
++	require.False(t, r.ResolveType(ctx, 7, "off_cpu", nil).Keep)
++	gpu := r.ResolveType(ctx, 7, "gpu_kernel_time", nil)
++	require.True(t, gpu.Keep)
++	require.True(t, r.Resolve(ctx, 7, nil).Keep, "lookups without a profile type are not matched by the rule")
++
++	// Meta labels, including the profile type, never reach the result.
++	gpu.Labels.Range(func(l labels.Label) {
++		require.NotContains(t, l.Name, model.MetaLabelPrefix)
++	})
++
++	// Repeated lookups hit the per-type cache, and the providers ran once
++	// for the process across all four types.
++	require.False(t, r.ResolveType(ctx, 7, "samples", nil).Keep)
++	require.True(t, r.ResolveType(ctx, 7, "gpu_kernel_time", nil).Keep)
++	require.Equal(t, 1, p.calls)
++}
++
++func TestResolveTypeWithoutTypeRulesSharesProcessResult(t *testing.T) {
++	r, p := newTestResolver(t, []*relabel.Config{{
++		Action:       relabel.Drop,
++		SourceLabels: model.LabelNames{"__meta_kubernetes_pod_label_cpu_profiling"},
++		Regex:        relabel.MustNewRegexp("false"),
++	}})
++	ctx := context.Background()
++
++	require.False(t, r.perType)
++	require.False(t, r.ResolveType(ctx, 7, "samples", nil).Keep)
++	require.False(t, r.ResolveType(ctx, 7, "gpu_kernel_time", nil).Keep, "a process-wide rule still drops every type")
++	require.Equal(t, 1, p.calls)
++}
++
++func TestTypedKeyHashSeparatesTypes(t *testing.T) {
++	a := typedKey{pid: 42, typ: "samples"}.hash()
++	b := typedKey{pid: 42, typ: "gpu_kernel_time"}.hash()
++	c := typedKey{pid: 43, typ: "samples"}.hash()
++	require.NotEqual(t, a, b)
++	require.NotEqual(t, a, c)
++	require.Equal(t, a, typedKey{pid: 42, typ: "samples"}.hash())
++}
+diff --git a/reporter/processlabels/resolver.go b/reporter/processlabels/resolver.go
+index 6814ce48..6389baf7 100644
+--- a/reporter/processlabels/resolver.go
++++ b/reporter/processlabels/resolver.go
+@@ -34,6 +34,12 @@ import (
+ 	"github.com/parca-dev/parca-agent/reporter/metadata"
+ )
+ 
++// ProfileTypeLabel names the meta label that carries the profile type a
++// sample belongs to, such as "samples" for on-CPU stacks or "gpu_kernel_time"
++// for CUDA kernels. Relabel rules that read it decide per profile type instead
++// of once per process, so they can drop one kind of sample and keep the rest.
++const ProfileTypeLabel = "__meta_profile_type"
++
+ // Result is a process's label set after relabelling. Keep is false when a
+ // relabel rule dropped the process, in which case nothing about it should be
+ // reported.
+@@ -61,6 +67,52 @@ type Resolver struct {
+ 	providers      []metadata.MetadataProvider
+ 	relabelConfigs []*relabel.Config
+ 	nodeName       string
++
++	// perType is set when a relabel rule reads ProfileTypeLabel. The
++	// providers' output is then cached per PID in discovered, and the
++	// relabelled result per PID and profile type in typed, so the providers
++	// still run once per process.
++	perType    bool
++	discovered *lru.SyncedLRU[libpf.PID, discovered]
++	typed      *lru.SyncedLRU[typedKey, Result]
++}
++
++// discovered is a process's label set before relabelling.
++type discovered struct {
++	labels    labels.Labels
++	cacheable bool
++}
++
++type typedKey struct {
++	pid libpf.PID
++	typ string
++}
++
++// hash is FNV-1a over the PID and the profile type name.
++func (k typedKey) hash() uint32 {
++	h := uint32(2166136261)
++	for v := uint32(k.pid); ; v >>= 8 {
++		h = (h ^ (v & 0xff)) * 16777619
++		if v < 0x100 {
++			break
++		}
++	}
++	for i := 0; i < len(k.typ); i++ {
++		h = (h ^ uint32(k.typ[i])) * 16777619
++	}
++	return h
++}
++
++// readsProfileType reports whether any rule reads ProfileTypeLabel.
++func readsProfileType(cfgs []*relabel.Config) bool {
++	for _, c := range cfgs {
++		for _, l := range c.SourceLabels {
++			if string(l) == ProfileTypeLabel {
++				return true
++			}
++		}
++	}
++	return false
+ }
+ 
+ // New builds a Resolver.
+@@ -70,13 +122,25 @@ func New(cfg Config) (*Resolver, error) {
+ 		return nil, err
+ 	}
+ 	cache.SetLifetime(cfg.LabelTTL)
+-	return &Resolver{
++	r := &Resolver{
+ 		cfg:            cfg,
+ 		cache:          cache,
+ 		providers:      cfg.Providers,
+ 		relabelConfigs: cfg.RelabelConfigs,
+ 		nodeName:       cfg.NodeName,
+-	}, nil
++		perType:        readsProfileType(cfg.RelabelConfigs),
++	}
++	if r.perType {
++		if r.discovered, err = lru.NewSynced[libpf.PID, discovered](cfg.CacheSize, libpf.PID.Hash32); err != nil {
++			return nil, err
++		}
++		r.discovered.SetLifetime(cfg.LabelTTL)
++		if r.typed, err = lru.NewSynced[typedKey, Result](cfg.CacheSize, typedKey.hash); err != nil {
++			return nil, err
++		}
++		r.typed.SetLifetime(cfg.LabelTTL)
++	}
++	return r, nil
+ }
+ 
+ // DefaultProviders returns parca-agent's metadata provider chain. executables
+@@ -124,37 +188,75 @@ func (r *Resolver) RelabelConfigs() []*relabel.Config { return r.relabelConfigs
+ // providers run, so relabel rules can see them; since the result is cached per
+ // PID, seed must depend only on the process, not on the call.
+ func (r *Resolver) Resolve(ctx context.Context, pid libpf.PID, seed func(*labels.Builder)) Result {
+-	if res, ok := r.cache.Get(pid); ok {
++	return r.ResolveType(ctx, pid, "", seed)
++}
++
++// ResolveType is Resolve for samples of one profile type, named by its sample
++// type (see ProfileTypeLabel). Rules that read ProfileTypeLabel see typ, and
++// the result is cached per PID and type; without such rules typ is ignored and
++// every type shares the per-PID result.
++func (r *Resolver) ResolveType(ctx context.Context, pid libpf.PID, typ string, seed func(*labels.Builder)) Result {
++	if !r.perType {
++		if res, ok := r.cache.Get(pid); ok {
++			return res
++		}
++		lb, cacheable := r.discover(ctx, pid, seed)
++		res := r.relabel(lb)
++		if cacheable {
++			r.cache.Add(pid, res)
++		}
+ 		return res
+ 	}
+ 
++	key := typedKey{pid: pid, typ: typ}
++	if res, ok := r.typed.Get(key); ok {
++		return res
++	}
++	d, ok := r.discovered.Get(pid)
++	if !ok {
++		lb, cacheable := r.discover(ctx, pid, seed)
++		d = discovered{labels: lb.Labels(), cacheable: cacheable}
++		if cacheable {
++			r.discovered.Add(pid, d)
++		}
++	}
++	lb := labels.NewBuilder(d.labels)
++	if typ != "" {
++		lb.Set(ProfileTypeLabel, typ)
++	}
++	res := r.relabel(lb)
++	if d.cacheable {
++		r.typed.Add(key, res)
++	}
++	return res
++}
++
++// discover runs the seed and the providers. cacheable is false when a provider
++// could not produce complete metadata yet.
++func (r *Resolver) discover(ctx context.Context, pid libpf.PID, seed func(*labels.Builder)) (*labels.Builder, bool) {
+ 	lb := &labels.Builder{}
+ 	lb.Set("node", r.nodeName)
+ 	if seed != nil {
+ 		seed(lb)
+ 	}
+-
+ 	cacheable := true
+ 	for _, p := range r.providers {
+ 		cacheable = p.AddMetadata(ctx, pid, lb) && cacheable
+ 	}
++	return lb, cacheable
++}
+ 
++// relabel applies the rules and deletes the meta labels afterwards. Other
++// internal labels propagate to the target which decides whether they will be
++// part of their label set.
++func (r *Resolver) relabel(lb *labels.Builder) Result {
+ 	keep := relabel.ProcessBuilder(lb, r.relabelConfigs...)
+-
+-	// Meta labels are deleted after relabelling. Other internal labels
+-	// propagate to the target which decides whether they will be part of
+-	// their label set.
+ 	lb.Range(func(lbl labels.Label) {
+ 		if strings.HasPrefix(lbl.Name, model.MetaLabelPrefix) {
+ 			lb.Del(lbl.Name)
+ 		}
+ 	})
+-
+-	res := Result{Labels: lb.Labels(), Keep: keep}
+-	if cacheable {
+-		r.cache.Add(pid, res)
+-	}
+-	return res
++	return Result{Labels: lb.Labels(), Keep: keep}
+ }
+ 
+ // Workload names pid's Kubernetes workload from what pod discovery has
+-- 
+2.53.0
+
