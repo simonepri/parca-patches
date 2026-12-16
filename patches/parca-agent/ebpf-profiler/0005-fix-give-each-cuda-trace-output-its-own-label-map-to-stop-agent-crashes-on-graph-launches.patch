@@ -1,0 +1,138 @@
+From 0a7553f53315a0fffb6b93d3fa9a1d827162fdee Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:25:36 +0000
+Subject: [PATCH] gpu: give each CUDA trace output its own label map
+
+The kernels of one graph launch share the stored trace, and prepTrace wrote
+cuda_device, cuda_stream and cuda_graph into that trace's label map for every
+kernel. parca-agent reports each batch of outputs on its own goroutine, so one
+goroutine could iterate the map while another wrote it, and the runtime aborts
+with a concurrent map iteration and map write.
+
+Write the labels into a copy instead, so a stored trace's map never changes
+after it is created.
+---
+ interpreter/gpu/cuda.go        | 13 +++---
+ interpreter/gpu/labels_test.go | 72 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 80 insertions(+), 5 deletions(-)
+ create mode 100644 interpreter/gpu/labels_test.go
+
+diff --git a/interpreter/gpu/cuda.go b/interpreter/gpu/cuda.go
+index ed357d87..238af7ab 100644
+--- a/interpreter/gpu/cuda.go
++++ b/interpreter/gpu/cuda.go
+@@ -3,6 +3,7 @@ package gpu // import "go.opentelemetry.io/ebpf-profiler/interpreter/gpu"
+ import (
+ 	"bytes"
+ 	"fmt"
++	"maps"
+ 	"os"
+ 	"strconv"
+ 	"strings"
+@@ -995,8 +996,6 @@ func (f *gpuTraceFixer) prepTrace(trace *libpf.Trace, meta *samples.TraceEventMe
+ 		// Graphs can have many kernels with same correlation ID.
+ 		// Copy Trace (Frames differ per kernel, Hash differs) and Meta (ContextValues differ)
+ 		// since the original stays in the map for future timing events.
+-		// CustomLabels are NOT copied: all events for the same correlation ID share
+-		// identical cuda_device/cuda_stream/cuda_graph values.
+ 		traceCopy := *trace
+ 		traceCopy.Frames = make(libpf.Frames, len(trace.Frames))
+ 		copy(traceCopy.Frames, trace.Frames)
+@@ -1006,9 +1005,13 @@ func (f *gpuTraceFixer) prepTrace(trace *libpf.Trace, meta *samples.TraceEventMe
+ 	}
+ 
+ 	out.Meta.ContextValues = []uint64{ev.End - ev.Start}
+-	if out.Trace.CustomLabels == nil {
+-		out.Trace.CustomLabels = make(map[libpf.String]libpf.String)
+-	}
++	// Write the CUDA labels into a new map rather than the trace's own. The
++	// kernels of one graph launch share the stored trace, and each output can
++	// be reported on another goroutine while the next one is prepared, so a
++	// shared map would be read and written at the same time.
++	labels := make(map[libpf.String]libpf.String, len(out.Trace.CustomLabels)+3)
++	maps.Copy(labels, out.Trace.CustomLabels)
++	out.Trace.CustomLabels = labels
+ 
+ 	out.Trace.CustomLabels[cudaDevice] = libpf.Intern(strconv.FormatUint(uint64(ev.Dev), 10))
+ 	if ev.Stream != 0 {
+diff --git a/interpreter/gpu/labels_test.go b/interpreter/gpu/labels_test.go
+new file mode 100644
+index 00000000..d82c6b78
+--- /dev/null
++++ b/interpreter/gpu/labels_test.go
+@@ -0,0 +1,72 @@
++// Copyright The OpenTelemetry Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package gpu_test
++
++import (
++	"reflect"
++	"sync"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"go.opentelemetry.io/ebpf-profiler/interpreter/gpu"
++	"go.opentelemetry.io/ebpf-profiler/libpf"
++	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
++)
++
++// TestGraphKernelLabelsAreNotShared checks that the outputs for the kernels of
++// one CUDA graph launch do not share a label map with each other or with the
++// stored trace. The reporter reads each output's labels on its own goroutine
++// while later kernels of the same launch are still being prepared.
++func TestGraphKernelLabelsAreNotShared(t *testing.T) {
++	const pid = libpf.PID(510)
++	gpu.RegisterTestFixer(pid)
++	t.Cleanup(func() { gpu.UnregisterTestFixer(pid) })
++
++	const correlationID = 300
++	trace := makeSymbolizedTrace(0, 2, correlationID, -int32(gpu.CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch))
++	trace.CustomLabels = map[libpf.String]libpf.String{libpf.Intern("app"): libpf.Intern("x")}
++	meta := &samples.TraceEventMeta{PID: pid}
++	require.Empty(t, gpu.InterceptTrace(trace, meta))
++
++	kernelName := gpu.FakeKernelNamePtr(pid, "_Z6kernelv")
++	event := func(start uint64) gpu.CuptiKernelEvent {
++		return gpu.CuptiKernelEvent{
++			Pid: uint32(pid), Id: correlationID, Start: start, End: start + 10,
++			Dev: 0, Stream: 3, Graph: 9, NamePtr: kernelName,
++		}
++	}
++
++	first := gpu.AddTimes([]gpu.CuptiKernelEvent{event(1000)})
++	require.Len(t, first, 1)
++
++	// Read the first output's labels while more kernels of the same launch
++	// are prepared, as the reporter does. With a shared map, go test -race
++	// reports this and the runtime can abort with a concurrent map write.
++	var wg sync.WaitGroup
++	wg.Go(func() {
++		for range 200 {
++			for k, v := range first[0].Trace.CustomLabels {
++				_, _ = k.String(), v.String()
++			}
++		}
++	})
++	var rest []gpu.CudaTraceOutput
++	for i := range 200 {
++		rest = append(rest, gpu.AddTimes([]gpu.CuptiKernelEvent{event(uint64(2000 + 100*i))})...)
++	}
++	wg.Wait()
++	require.NotEmpty(t, rest)
++
++	firstLabels := reflect.ValueOf(first[0].Trace.CustomLabels).UnsafePointer()
++	for _, out := range rest {
++		assert.NotEqual(t, firstLabels, reflect.ValueOf(out.Trace.CustomLabels).UnsafePointer(),
++			"graph kernel outputs must not share a label map")
++		assert.Equal(t, "x", out.Trace.CustomLabels[libpf.Intern("app")].String())
++		assert.Equal(t, "9", out.Trace.CustomLabels[libpf.Intern("cuda_graph")].String())
++	}
++	assert.Equal(t, map[libpf.String]libpf.String{libpf.Intern("app"): libpf.Intern("x")}, trace.CustomLabels,
++		"the stored trace's labels must not change")
++}
+-- 
+2.53.0
+
