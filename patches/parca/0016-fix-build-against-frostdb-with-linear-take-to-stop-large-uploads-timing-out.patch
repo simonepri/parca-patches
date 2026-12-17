@@ -1,0 +1,50 @@
+From 40595e71547af629add0741354497fef98bd41ff Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:40:11 +0000
+Subject: [PATCH] build: use frostdb with linear TakeListColumn
+
+NewRecord sorts each uploaded record and takes it in sorted order.
+frostdb's TakeListColumn resized the stacktrace column's dictionary builder
+to its length after every row, so taking the column was quadratic in the
+number of rows and large WriteArrow uploads spent most of their time in
+memset. Build against polarsignals/frostdb#1021 on top of the pinned
+frostdb commit until a frostdb release includes it.
+---
+ go.mod | 2 ++
+ go.sum | 4 ++--
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/go.mod b/go.mod
+index 2cdc50a..c34b64c 100644
+--- a/go.mod
++++ b/go.mod
+@@ -295,3 +295,5 @@ require (
+ 	sigs.k8s.io/structured-merge-diff/v6 v6.3.0 // indirect
+ 	sigs.k8s.io/yaml v1.6.0 // indirect
+ )
++
++replace github.com/polarsignals/frostdb => github.com/simonepri/frostdb v0.0.0-20261217173759-dd7f38060d0f
+diff --git a/go.sum b/go.sum
+index 3039071..d02f836 100644
+--- a/go.sum
++++ b/go.sum
+@@ -798,8 +798,6 @@ github.com/planetscale/vtprotobuf v0.6.1-0.20250313105119-ba97887b0a25/go.mod h1
+ github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
+ github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 h1:Jamvg5psRIccs7FGNTlIRMkT8wgtp5eCXdBlqhYGL6U=
+ github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
+-github.com/polarsignals/frostdb v0.0.0-20260121113628-9e5cfe0171ad h1:tN+33DEz2/abTDSRSPuq6giixIy5NOBr7IcX107Uhec=
+-github.com/polarsignals/frostdb v0.0.0-20260121113628-9e5cfe0171ad/go.mod h1:/s+TPtlT5A2Tfc9XuX3375vyUMc1om+QlJFtOkWPOec=
+ github.com/polarsignals/iceberg-go v0.0.0-20240502213135-2ee70b71e76b h1:Dbm5itapR0uYIMujR8OntWpDJ/nm5OM6JiaKauLcZ4Y=
+ github.com/polarsignals/iceberg-go v0.0.0-20240502213135-2ee70b71e76b/go.mod h1:5T9ChEZjRNhAGGLwH1cqzDA7wXB84SmU+WkXQr/ZAjo=
+ github.com/polarsignals/wal v0.0.0-20240619104840-9da940027f9c h1:ReFgEXqZ9/y+/9ZdNHOa1L62wqt8mWqoqrWutWj2x+A=
+@@ -877,6 +875,8 @@ github.com/shoenig/test v1.12.2/go.mod h1:UxJ6u/x2v/TNs/LoLxBNJRV9DiwBBKYxXSyczs
+ github.com/shopspring/decimal v1.4.0 h1:bxl37RwXBklmTi0C79JfXCEBD1cqqHt0bbgBAGFp81k=
+ github.com/shopspring/decimal v1.4.0/go.mod h1:gawqmDU56v4yIKSwfBSFip1HdCCXN8/+DMd9qYNcwME=
+ github.com/shurcooL/sanitized_anchor_name v1.0.0/go.mod h1:1NzhyTcUVG4SuEtjjoZeVRXNmyL/1OwPU0+IJeTBvfc=
++github.com/simonepri/frostdb v0.0.0-20261217173759-dd7f38060d0f h1:CfbEPg64KUm+CdZl5u132OEBvgGqyvoIGU4xEcT84XU=
++github.com/simonepri/frostdb v0.0.0-20261217173759-dd7f38060d0f/go.mod h1:/s+TPtlT5A2Tfc9XuX3375vyUMc1om+QlJFtOkWPOec=
+ github.com/sirupsen/logrus v1.2.0/go.mod h1:LxeOpSwHxABJmUn/MG1IvRgCAasNZTLOkJPxbbu5VWo=
+ github.com/sirupsen/logrus v1.4.2/go.mod h1:tLMulIdttU9McNUspp0xgXVQah82FyeX6MwdIuYE2rE=
+ github.com/sirupsen/logrus v1.6.0/go.mod h1:7uNnSEd1DgxDLC74fIahvMZmmYsHGZGEOFrfsX/uA88=
+-- 
+2.53.0
