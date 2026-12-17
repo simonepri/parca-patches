@@ -1,0 +1,206 @@
+From 795ea29fc9214e6e7cf30c3e032d87e864a90f5a Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:53:33 +0000
+Subject: [PATCH] fix(clickhouse): send large records as several blocks
+
+---
+ pkg/clickhouse/ingester.go            |  43 ++++++++++-
+ pkg/clickhouse/ingester_flush_test.go | 104 ++++++++++++++++++++++++++
+ 2 files changed, 143 insertions(+), 4 deletions(-)
+ create mode 100644 pkg/clickhouse/ingester_flush_test.go
+
+diff --git a/pkg/clickhouse/ingester.go b/pkg/clickhouse/ingester.go
+index 2b0e056..ff77487 100644
+--- a/pkg/clickhouse/ingester.go
++++ b/pkg/clickhouse/ingester.go
+@@ -30,17 +30,26 @@ import (
+ // cancelCheckRows is how many rows Ingest converts between checks for a cancelled context.
+ const cancelCheckRows = 1024
+ 
++// defaultFlushBytes is roughly how much row data Ingest appends before it sends the rows so far to ClickHouse as
++// one block. A record expands a lot on the way in, because every sample repeats its frames' file and function
++// names, and ClickHouse holds a whole block in memory while it writes it. Without a bound, one large record made a
++// single block that went over ClickHouse's per-query memory limit. ClickHouse squashes small blocks of one INSERT
++// back up to min_insert_block_size_bytes before it writes parts, so flushing more often does not add parts.
++const defaultFlushBytes = 64 << 20
++
+ // Ingester implements the ingester.Ingester interface for ClickHouse.
+ type Ingester struct {
+-	logger log.Logger
+-	client *Client
++	logger     log.Logger
++	client     *Client
++	flushBytes int
+ }
+ 
+ // NewIngester creates a new ClickHouse ingester.
+ func NewIngester(logger log.Logger, client *Client) *Ingester {
+ 	return &Ingester{
+-		logger: logger,
+-		client: client,
++		logger:     logger,
++		client:     client,
++		flushBytes: defaultFlushBytes,
+ 	}
+ }
+ 
+@@ -92,6 +101,7 @@ func (i *Ingester) Ingest(ctx context.Context, record arrow.RecordBatch) error {
+ 		}
+ 	}
+ 
++	pending := 0
+ 	for row := 0; row < int(record.NumRows()); row++ {
+ 		// Converting rows holds a pooled connection, so stop once the caller has gone.
+ 		if row%cancelCheckRows == 0 {
+@@ -155,6 +165,14 @@ func (i *Ingester) Ingest(ctx context.Context, record arrow.RecordBatch) error {
+ 			level.Error(i.logger).Log("msg", "failed to append row to batch", "err", err)
+ 			return fmt.Errorf("failed to append row to batch: %w", err)
+ 		}
++
++		pending += rowSize(name, sampleType, sampleUnit, periodType, periodUnit, labels, stacktraceData)
++		if pending >= i.flushBytes {
++			if err := batch.Flush(); err != nil {
++				return fmt.Errorf("failed to flush batch: %w", err)
++			}
++			pending = 0
++		}
+ 	}
+ 
+ 	sent = true
+@@ -165,6 +183,23 @@ func (i *Ingester) Ingest(ctx context.Context, record arrow.RecordBatch) error {
+ 	return nil
+ }
+ 
++// rowSize estimates how many bytes a row adds to a ClickHouse block: the string lengths plus 8 bytes for every
++// number, including the five fixed numeric columns and the six numbers each frame carries.
++func rowSize(name, sampleType, sampleUnit, periodType, periodUnit string, labels map[string]string, st StacktraceData) int {
++	n := len(name) + len(sampleType) + len(sampleUnit) + len(periodType) + len(periodUnit) + 5*8
++	for k, v := range labels {
++		n += len(k) + len(v)
++	}
++	n += 8 * (len(st.Addresses) + len(st.MappingStarts) + len(st.MappingLimits) + len(st.MappingOffsets) +
++		len(st.LineNumbers) + len(st.FunctionStartLines))
++	for _, strs := range [][]string{st.MappingFiles, st.MappingBuildIDs, st.FunctionNames, st.FunctionSystemNames, st.FunctionFilenames} {
++		for _, s := range strs {
++			n += len(s)
++		}
++	}
++	return n
++}
++
+ // StacktraceData holds the extracted stacktrace information for a single sample.
+ type StacktraceData struct {
+ 	Addresses           []uint64
+diff --git a/pkg/clickhouse/ingester_flush_test.go b/pkg/clickhouse/ingester_flush_test.go
+new file mode 100644
+index 0000000..bd5d34f
+--- /dev/null
++++ b/pkg/clickhouse/ingester_flush_test.go
+@@ -0,0 +1,104 @@
++// Copyright 2024-2026 The Parca Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package clickhouse
++
++import (
++	"context"
++	"strings"
++	"testing"
++
++	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
++	"github.com/apache/arrow-go/v18/arrow"
++	"github.com/apache/arrow-go/v18/arrow/array"
++	"github.com/apache/arrow-go/v18/arrow/memory"
++	"github.com/go-kit/log"
++
++	"github.com/parca-dev/parca/pkg/profile"
++)
++
++// recordingBatch counts the rows appended since the last flush and records the size of every block it would send.
++type recordingBatch struct {
++	driver.Batch
++	pending int
++	blocks  []int
++	sent    bool
++}
++
++func (b *recordingBatch) Append(...any) error { b.pending++; return nil }
++func (b *recordingBatch) Abort() error        { return nil }
++
++func (b *recordingBatch) Flush() error {
++	if b.pending > 0 {
++		b.blocks = append(b.blocks, b.pending)
++	}
++	b.pending = 0
++	return nil
++}
++
++func (b *recordingBatch) Send() error {
++	if err := b.Flush(); err != nil {
++		return err
++	}
++	b.sent = true
++	return nil
++}
++
++type batchConn struct {
++	driver.Conn
++	batch *recordingBatch
++}
++
++func (c batchConn) PrepareBatch(context.Context, string, ...driver.PrepareBatchOption) (driver.Batch, error) {
++	return c.batch, nil
++}
++
++// TestIngestFlushesBoundedBlocks checks that a large record reaches ClickHouse as several blocks of bounded size
++// rather than as one block, and that every row is still sent.
++func TestIngestFlushesBoundedBlocks(t *testing.T) {
++	schema := arrow.NewSchema([]arrow.Field{
++		{Name: profile.ColumnName, Type: arrow.BinaryTypes.String},
++		{Name: profile.ColumnValue, Type: arrow.PrimitiveTypes.Int64},
++	}, nil)
++	b := array.NewRecordBuilder(memory.NewGoAllocator(), schema)
++	defer b.Release()
++	name := strings.Repeat("n", 100)
++	const rows = 10
++	for i := 0; i < rows; i++ {
++		b.Field(0).(*array.StringBuilder).Append(name)
++		b.Field(1).(*array.Int64Builder).Append(int64(i))
++	}
++	record := b.NewRecordBatch()
++	defer record.Release()
++
++	batch := &recordingBatch{}
++	ingester := NewIngester(log.NewNopLogger(), &Client{conn: batchConn{batch: batch}})
++	// Each row is about 140 bytes (a 100-byte name plus five 8-byte numbers), so three rows pass the bound.
++	ingester.flushBytes = 3 * 120
++
++	if err := ingester.Ingest(context.Background(), record); err != nil {
++		t.Fatalf("Ingest() error = %v", err)
++	}
++	if !batch.sent {
++		t.Fatal("Ingest() did not send the batch")
++	}
++	want := []int{3, 3, 3, 1}
++	if len(batch.blocks) != len(want) {
++		t.Fatalf("blocks = %v, want %v", batch.blocks, want)
++	}
++	for i := range want {
++		if batch.blocks[i] != want[i] {
++			t.Fatalf("blocks = %v, want %v", batch.blocks, want)
++		}
++	}
++}
+-- 
+2.53.0
+
