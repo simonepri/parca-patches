@@ -1,31 +1,30 @@
-From ee7efe58d5f5484e10b05318a3f83344122d8b69 Mon Sep 17 00:00:00 2001
+From 84fb1ade9ca4b8aa9ec1a9ffa33f6a6fd67b5c46 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Fri, 25 Dec 2026 19:49:55 +0000
+Date: Fri, 25 Dec 2026 21:54:07 +0000
 Subject: [PATCH] perf: return distinct locations for ClickHouse merges
 
-ClickHouse returns a mapping and function tuple for every frame in a
-merge result. Many stacks reuse the same locations, so Parca repeatedly
-decodes and appends the same strings.
+Reading mappings and function names with every stack frame repeats
+the same strings across large merge results.
 
-Add an opt-in query that groups stacks by location IDs and fetches a
-dictionary of distinct locations. Gather Arrow values and dictionary
-indices to retain the existing records and retry with full tuples if
-location IDs are ambiguous or missing.
+Fetch compact stack IDs and load one location table alongside the
+stack ranges. Count the table and stack queries against the same
+connection budget, and retry inconsistent ranges with full stacks.
 ---
- pkg/clickhouse/merge_locations.go      | 382 +++++++++++++++++++++++++
- pkg/clickhouse/merge_locations_test.go | 192 +++++++++++++
- pkg/clickhouse/querier.go              | 105 ++++---
+ pkg/clickhouse/merge_locations.go      | 406 +++++++++++++++++++++++++
+ pkg/clickhouse/merge_locations_test.go | 273 +++++++++++++++++
+ pkg/clickhouse/merge_parallel.go       |  23 +-
+ pkg/clickhouse/querier.go              | 118 +++++--
  pkg/parca/parca.go                     |   3 +
- 4 files changed, 649 insertions(+), 33 deletions(-)
+ 5 files changed, 784 insertions(+), 39 deletions(-)
  create mode 100644 pkg/clickhouse/merge_locations.go
  create mode 100644 pkg/clickhouse/merge_locations_test.go
 
 diff --git a/pkg/clickhouse/merge_locations.go b/pkg/clickhouse/merge_locations.go
 new file mode 100644
-index 0000000..8c031cd
+index 000000000..442249f4e
 --- /dev/null
 +++ b/pkg/clickhouse/merge_locations.go
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,406 @@
 +// Copyright 2024-2026 The Parca Authors
 +// Licensed under the Apache License, Version 2.0 (the "License");
 +// you may not use this file except in compliance with the License.
@@ -47,13 +46,13 @@ index 0000000..8c031cd
 +	"fmt"
 +	"math"
 +	"slices"
-+	"sync"
 +
 +	"github.com/apache/arrow-go/v18/arrow"
 +	"github.com/apache/arrow-go/v18/arrow/array"
 +	"github.com/apache/arrow-go/v18/arrow/compute"
 +	"github.com/apache/arrow-go/v18/arrow/compute/exec"
 +	"github.com/apache/arrow-go/v18/arrow/memory"
++	"golang.org/x/sync/errgroup"
 +
 +	"github.com/parca-dev/parca/pkg/profile"
 +)
@@ -90,7 +89,7 @@ index 0000000..8c031cd
 +	args []any,
 +	groupByLabels string,
 +	invertCallStacks bool,
-+	loadLocations func([]mergeLocationSample) (*mergeLocationTable, error),
++	loadLocations func() (*mergeLocationTable, error),
 +) ([]arrow.RecordBatch, error) {
 +	samples, err := q.queryMergeLocationSamples(ctx, where, args, groupByLabels)
 +	if err != nil || len(samples) == 0 {
@@ -99,7 +98,7 @@ index 0000000..8c031cd
 +
 +	var locations *mergeLocationTable
 +	if slices.ContainsFunc(samples, func(s mergeLocationSample) bool { return len(s.ids) != 0 }) {
-+		locations, err = loadLocations(samples)
++		locations, err = loadLocations()
 +		if err != nil {
 +			return nil, err
 +		}
@@ -121,6 +120,12 @@ index 0000000..8c031cd
 +		GROUP BY location_ids, period%s
 +	`, mergeLocationTuple, q.client.FullTableName(), where, groupByLabels)
 +	pruning, args := q.mergePruningClause(where, args)
++	release, err := q.acquireMergeSlot(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer release()
++
 +	rows, err := q.client.Query(ctx, query+pruning, args...)
 +	if err != nil {
 +		return nil, fmt.Errorf("query merge location IDs: %w", err)
@@ -157,36 +162,59 @@ index 0000000..8c031cd
 +	return samples, nil
 +}
 +
-+// mergeLocationLoader lets the ranges of a merge share one location table.
-+func (q *Querier) mergeLocationLoader(ctx context.Context, where string, args []any) (func([]mergeLocationSample) (*mergeLocationTable, error), func()) {
-+	var (
-+		once  sync.Once
-+		table *mergeLocationTable
-+		err   error
-+	)
-+	load := func(samples []mergeLocationSample) (*mergeLocationTable, error) {
-+		once.Do(func() {
-+			var keep map[uint64]struct{}
-+			if q.mergeMinStackFraction > 0 {
-+				keep = make(map[uint64]struct{})
-+				for _, sample := range samples {
-+					for _, id := range sample.ids {
-+						keep[id] = struct{}{}
-+					}
-+				}
-+			}
-+			table, err = q.queryMergeLocationTable(ctx, where, args, keep)
-+		})
-+		return table, err
++func (q *Querier) withMergeLocations(
++	ctx context.Context,
++	where string,
++	args []any,
++	run func(context.Context, func() (*mergeLocationTable, error)) ([]arrow.RecordBatch, error),
++) ([]arrow.RecordBatch, error) {
++	// Reserve the location query's slot before the stack ranges compete for the rest.
++	release, err := q.acquireMergeSlot(ctx)
++	if err != nil {
++		return nil, err
 +	}
-+	return load, func() {
-+		if table != nil {
-+			table.record.Release()
++	group, ctx := errgroup.WithContext(ctx)
++	ready := make(chan struct{})
++	var table *mergeLocationTable
++	var tableErr error
++	group.Go(func() error {
++		defer close(ready)
++		defer release()
++		table, tableErr = q.queryMergeLocationTable(ctx, where, args)
++		if errors.Is(tableErr, errMergeLocationDictionary) {
++			return nil
 +		}
++		return tableErr
++	})
++
++	var records []arrow.RecordBatch
++	group.Go(func() error {
++		var err error
++		records, err = run(ctx, func() (*mergeLocationTable, error) {
++			select {
++			case <-ready:
++				return table, tableErr
++			case <-ctx.Done():
++				return nil, ctx.Err()
++			}
++		})
++		return err
++	})
++
++	err = group.Wait()
++	if table != nil {
++		table.record.Release()
 +	}
++	if err != nil {
++		for _, record := range records {
++			record.Release()
++		}
++		return nil, err
++	}
++	return records, nil
 +}
 +
-+func (q *Querier) queryMergeLocationTable(ctx context.Context, where string, args []any, keep map[uint64]struct{}) (*mergeLocationTable, error) {
++func (q *Querier) queryMergeLocationTable(ctx context.Context, where string, args []any) (*mergeLocationTable, error) {
 +	query := fmt.Sprintf(`
 +		SELECT DISTINCT cityHash64(location) AS location_id, untuple(location)
 +		FROM %s
@@ -209,11 +237,6 @@ index 0000000..8c031cd
 +			&loc.mappingFile, &loc.mappingBuildID, &loc.lineNumber, &loc.functionName, &loc.functionSystemName,
 +			&loc.functionFilename, &loc.functionStartLine); err != nil {
 +			return nil, fmt.Errorf("scan merge location: %w", err)
-+		}
-+		if keep != nil {
-+			if _, ok := keep[id]; !ok {
-+				continue
-+			}
 +		}
 +		if previous, ok := seen[id]; ok {
 +			if previous != loc {
@@ -410,10 +433,10 @@ index 0000000..8c031cd
 +}
 diff --git a/pkg/clickhouse/merge_locations_test.go b/pkg/clickhouse/merge_locations_test.go
 new file mode 100644
-index 0000000..ab8fe11
+index 000000000..08beedfa8
 --- /dev/null
 +++ b/pkg/clickhouse/merge_locations_test.go
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,273 @@
 +// Copyright 2024-2026 The Parca Authors
 +// Licensed under the Apache License, Version 2.0 (the "License");
 +// you may not use this file except in compliance with the License.
@@ -432,6 +455,7 @@ index 0000000..ab8fe11
 +import (
 +	"context"
 +	"encoding/base64"
++	"errors"
 +	"reflect"
 +	"strings"
 +	"sync"
@@ -451,19 +475,27 @@ index 0000000..ab8fe11
 +
 +type locationMergeConn struct {
 +	driver.Conn
-+	compact [][]any
-+	table   [][]any
-+	legacy  [][]any
-+	mu      sync.Mutex
-+	queries []string
++	compact     [][]any
++	table       [][]any
++	legacy      [][]any
++	mu          sync.Mutex
++	queries     []string
++	beforeQuery func(context.Context, string, []any) error
 +}
 +
-+func (*locationMergeConn) Stats() driver.Stats { return driver.Stats{MaxOpenConns: 10} }
++func (*locationMergeConn) Stats() driver.Stats {
++	return driver.Stats{MaxOpenConns: 10}
++}
 +
-+func (c *locationMergeConn) Query(_ context.Context, query string, _ ...any) (driver.Rows, error) {
++func (c *locationMergeConn) Query(ctx context.Context, query string, args ...any) (driver.Rows, error) {
 +	c.mu.Lock()
 +	c.queries = append(c.queries, query)
 +	c.mu.Unlock()
++	if c.beforeQuery != nil {
++		if err := c.beforeQuery(ctx, query, args); err != nil {
++			return nil, err
++		}
++	}
 +	switch {
 +	case strings.Contains(query, "GROUP BY location_ids"):
 +		return &locationMergeRows{data: c.compact}, nil
@@ -570,8 +602,10 @@ index 0000000..ab8fe11
 +			got := merge(true)
 +			require.JSONEq(t, string(want), string(got))
 +			require.Contains(t, string(got), base64.StdEncoding.EncodeToString([]byte("inlined")))
-+			require.Contains(t, conn.queries[1], "GROUP BY location_ids, period, CAST(labels.service AS String)")
-+			require.Contains(t, conn.queries[2], "ARRAY JOIN arrayZip")
++			require.True(t, strings.Contains(conn.queries[1], "GROUP BY location_ids, period, CAST(labels.service AS String)") ||
++				strings.Contains(conn.queries[2], "GROUP BY location_ids, period, CAST(labels.service AS String)"))
++			require.True(t, strings.Contains(conn.queries[1], "ARRAY JOIN arrayZip") ||
++				strings.Contains(conn.queries[2], "ARRAY JOIN arrayZip"))
 +			if strings.HasPrefix(tc.name, "retry") {
 +				require.Len(t, conn.queries, 4)
 +				require.Equal(t, conn.queries[0], conn.queries[3])
@@ -582,32 +616,140 @@ index 0000000..ab8fe11
 +	}
 +}
 +
-+func TestParallelCompactMergeQueriesOneLocationTable(t *testing.T) {
++func TestCompactMergeOverlapsQueriesAndCancelsOnFailure(t *testing.T) {
++	for _, failingQuery := range []string{"stacks", "locations"} {
++		t.Run(failingQuery, func(t *testing.T) {
++			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++			defer cancel()
++			started := make(chan struct{})
++			wantErr := errors.New("query failed")
++
++			conn := &locationMergeConn{
++				beforeQuery: func(ctx context.Context, query string, _ []any) error {
++					locations := strings.Contains(query, "ARRAY JOIN arrayZip")
++					if locations == (failingQuery == "locations") {
++						select {
++						case <-started:
++							return wantErr
++						case <-ctx.Done():
++							return ctx.Err()
++						}
++					}
++					close(started)
++					<-ctx.Done()
++					return ctx.Err()
++				},
++			}
++			mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
++			defer mem.AssertSize(t, 0)
++			q := NewQuerier(&Client{conn: conn}, log.NewNopLogger(), noop.NewTracerProvider().Tracer("test"),
++				mem, nil, WithMergeLocationIDs(true))
++
++			p, err := q.QueryMerge(ctx, "cpu:samples:count:cpu:nanoseconds:delta",
++				time.Unix(0, 100), time.Unix(0, 106), nil, false, "")
++			require.ErrorIs(t, err, wantErr)
++			require.Empty(t, p.Samples)
++			require.Len(t, conn.queries, 2)
++		})
++	}
++}
++
++func TestParallelCompactMergeQueriesOneFullRangeLocationTable(t *testing.T) {
++	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++	defer cancel()
++
++	type bounds struct{ start, end int64 }
++	var mu sync.Mutex
++	var locationRanges, stackRanges []bounds
++	locationsStarted := make(chan struct{})
++	stacksStarted := make(chan struct{})
++	var firstStack sync.Once
 +	conn := &locationMergeConn{
 +		compact: [][]any{{[]uint64{1}, int64(7), int64(1)}},
 +		table:   [][]any{{uint64(1), uint64(1), uint64(0), uint64(10), uint64(0), "app", "", int64(0), "", "", "", int64(0)}},
++		beforeQuery: func(ctx context.Context, query string, args []any) error {
++			r := bounds{args[len(args)-2].(int64), args[len(args)-1].(int64)}
++			if strings.Contains(query, "ARRAY JOIN arrayZip") {
++				mu.Lock()
++				locationRanges = append(locationRanges, r)
++				mu.Unlock()
++				close(locationsStarted)
++				select {
++				case <-stacksStarted:
++				case <-ctx.Done():
++					return ctx.Err()
++				}
++			} else {
++				mu.Lock()
++				stackRanges = append(stackRanges, r)
++				mu.Unlock()
++				firstStack.Do(func() { close(stacksStarted) })
++				select {
++				case <-locationsStarted:
++				case <-ctx.Done():
++					return ctx.Err()
++				}
++			}
++			return nil
++		},
 +	}
 +	mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
 +	defer mem.AssertSize(t, 0)
 +	q := NewQuerier(&Client{conn: conn}, log.NewNopLogger(), noop.NewTracerProvider().Tracer("test"),
-+		mem, nil, WithMergeLocationIDs(true), WithMergeParallelism(3))
-+	p, err := q.QueryMerge(t.Context(), "cpu:samples:count:cpu:nanoseconds:delta", time.Unix(1, 0), time.Unix(1, 30), nil, false, "")
++		mem, nil, WithMergeLocationIDs(true), WithMergeParallelism(2))
++	start := time.Unix(1, 0)
++	p, err := q.QueryMerge(ctx, "cpu:samples:count:cpu:nanoseconds:delta", start, start.Add(30), nil, false, "")
 +	require.NoError(t, err)
 +	for _, batch := range p.Samples {
 +		defer batch.Release()
 +	}
-+	require.Len(t, p.Samples, 3)
-+	require.Len(t, conn.queries, 4)
-+	locations := 0
-+	for _, query := range conn.queries {
-+		if strings.Contains(query, "ARRAY JOIN arrayZip") {
-+			locations++
-+		}
++	require.Len(t, p.Samples, 2)
++	require.Equal(t, []bounds{{start.UnixNano(), start.UnixNano() + 30}}, locationRanges)
++	require.ElementsMatch(t, []bounds{
++		{start.UnixNano(), start.UnixNano() + 14},
++		{start.UnixNano() + 15, start.UnixNano() + 30},
++	}, stackRanges)
++}
+diff --git a/pkg/clickhouse/merge_parallel.go b/pkg/clickhouse/merge_parallel.go
+index 99798a876..d7b6f9e9f 100644
+--- a/pkg/clickhouse/merge_parallel.go
++++ b/pkg/clickhouse/merge_parallel.go
+@@ -65,12 +65,6 @@ func (q *Querier) mergeRanges(
+ 	group, ctx := errgroup.WithContext(ctx)
+ 	for i, r := range ranges {
+ 		group.Go(func() error {
+-			select {
+-			case q.mergeSlots <- struct{}{}:
+-				defer func() { <-q.mergeSlots }()
+-			case <-ctx.Done():
+-				return ctx.Err()
+-			}
+ 			var err error
+ 			records[i], err = run(ctx, r)
+ 			return err
+@@ -89,3 +83,20 @@ func (q *Querier) mergeRanges(
+ 	}
+ 	return combined, nil
+ }
++
++func (q *Querier) acquireMergeSlot(ctx context.Context) (func(), error) {
++	slots := q.mergeSlots
++	if slots == nil {
++		slots = q.mergeLocationSlots
 +	}
-+	require.Equal(t, 1, locations)
++	if slots == nil {
++		return func() {}, ctx.Err()
++	}
++
++	select {
++	case slots <- struct{}{}:
++		return func() { <-slots }, nil
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
 +}
 diff --git a/pkg/clickhouse/querier.go b/pkg/clickhouse/querier.go
-index 37c9128..d45b8a4 100644
+index 37c912841..89dd16698 100644
 --- a/pkg/clickhouse/querier.go
 +++ b/pkg/clickhouse/querier.go
 @@ -15,6 +15,7 @@ package clickhouse
@@ -618,15 +760,16 @@ index 37c9128..d45b8a4 100644
  	"fmt"
  	"strings"
  	"time"
-@@ -48,6 +49,7 @@ type Querier struct {
+@@ -48,6 +49,8 @@ type Querier struct {
  	// stack.
  	mergeMinStackFraction float64
  	mergeSlots            chan struct{}
 +	mergeLocationIDs      bool
++	mergeLocationSlots    chan struct{}
  }
  
  // QuerierOption configures a Querier.
-@@ -75,6 +77,13 @@ func WithMergeParallelism(parallelism int) QuerierOption {
+@@ -75,6 +78,13 @@ func WithMergeParallelism(parallelism int) QuerierOption {
  	}
  }
  
@@ -640,7 +783,18 @@ index 37c9128..d45b8a4 100644
  // NewQuerier creates a new ClickHouse querier.
  func NewQuerier(
  	client *Client,
-@@ -664,7 +673,7 @@ func (q *Querier) QueryMerge(
+@@ -94,6 +104,10 @@ func NewQuerier(
+ 	for _, opt := range opts {
+ 		opt(q)
+ 	}
++	if q.mergeLocationIDs && q.mergeSlots == nil {
++		limit := max(1, min(2, q.client.Conn().Stats().MaxOpenConns/2))
++		q.mergeLocationSlots = make(chan struct{}, limit)
++	}
+ 	return q
+ }
+ 
+@@ -664,7 +678,7 @@ func (q *Querier) QueryMerge(
  	}
  
  	startNanos, endNanos := start.UnixNano(), end.UnixNano()
@@ -649,32 +803,36 @@ index 37c9128..d45b8a4 100644
  		timeFilter, timeArgs := TimeRangeFilter(r.start, r.end)
  		where := profileFilter + " AND " + timeFilter
  		args := append([]any{}, profileArgs...)
-@@ -673,7 +682,19 @@ func (q *Querier) QueryMerge(
+@@ -673,8 +687,22 @@ func (q *Querier) QueryMerge(
  			where += " AND " + labelFilter
  			args = append(args, labelArgs...)
  		}
 -		return q.queryMergeRange(ctx, endNanos-startNanos, where, args, groupByLabels, invertCallStacks)
+-	})
 +		return where, args
 +	}
 +
-+	var loadLocations func([]mergeLocationSample) (*mergeLocationTable, error)
++	run := func(ctx context.Context, loadLocations func() (*mergeLocationTable, error)) ([]arrow.RecordBatch, error) {
++		return q.mergeRanges(ctx, startNanos, endNanos, func(ctx context.Context, r mergeRange) ([]arrow.RecordBatch, error) {
++			where, args := mergeWhere(r)
++			return q.queryMergeRange(ctx, endNanos-startNanos, where, args, groupByLabels, invertCallStacks, loadLocations)
++		})
++	}
++	var records []arrow.RecordBatch
 +	if q.mergeLocationIDs {
 +		where, args := mergeWhere(mergeRange{startNanos, endNanos})
-+		var release func()
-+		loadLocations, release = q.mergeLocationLoader(ctx, where, args)
-+		defer release()
++		records, err = q.withMergeLocations(ctx, where, args, run)
++	} else {
++		records, err = run(ctx, nil)
 +	}
-+	records, err := q.mergeRanges(ctx, startNanos, endNanos, func(ctx context.Context, r mergeRange) ([]arrow.RecordBatch, error) {
-+		where, args := mergeWhere(r)
-+		return q.queryMergeRange(ctx, endNanos-startNanos, where, args, groupByLabels, invertCallStacks, loadLocations)
- 	})
  	if err != nil {
  		return profile.Profile{}, err
-@@ -694,7 +715,16 @@ func (q *Querier) queryMergeRange(
+ 	}
+@@ -694,7 +722,16 @@ func (q *Querier) queryMergeRange(
  	args []any,
  	groupByLabels string,
  	invertCallStacks bool,
-+	loadLocations func([]mergeLocationSample) (*mergeLocationTable, error),
++	loadLocations func() (*mergeLocationTable, error),
  ) ([]arrow.RecordBatch, error) {
 +	if loadLocations != nil {
 +		records, err := q.queryCompactMerge(ctx, where, args, groupByLabels, invertCallStacks, loadLocations)
@@ -687,7 +845,7 @@ index 37c9128..d45b8a4 100644
  	// Query aggregates by stacktrace, period, and optional labels.
  	// Period is grouped by (like FrostDB's ColumnPeriod in selectMerge).
  	// Duration uses the query time range for per-second calculation (matching FrostDB).
-@@ -737,27 +767,31 @@ func (q *Querier) queryMergeRange(
+@@ -737,27 +774,37 @@ func (q *Querier) queryMergeRange(
  			%s
  	`, groupByLabels)
  
@@ -704,9 +862,14 @@ index 37c9128..d45b8a4 100644
 -		whereArgs := args
 -		args = append(args, q.mergeMinStackFraction)
 -		args = append(args, whereArgs...)
--	}
 +	pruning, args := q.mergePruningClause(where, args)
 +	sqlQuery += pruning
++
++	release, err := q.acquireMergeSlot(ctx)
++	if err != nil {
++		return nil, err
+ 	}
++	defer release()
  
  	rows, err := q.client.Query(ctx, sqlQuery, args...)
  	if err != nil {
@@ -734,7 +897,7 @@ index 37c9128..d45b8a4 100644
  }
  
  // GetProfileMetadataMappings returns unique mapping files for the given query.
-@@ -957,9 +991,7 @@ func (q *Querier) rowsToArrowRecords(
+@@ -957,9 +1004,7 @@ func (q *Querier) rowsToArrowRecords(
  	_, span := q.tracer.Start(ctx, "ClickHouse/rowsToArrowRecords")
  	defer span.End()
  
@@ -744,16 +907,16 @@ index 37c9128..d45b8a4 100644
  
  	for rows.Next() {
  		var s sampleData
-@@ -968,7 +1000,28 @@ func (q *Querier) rowsToArrowRecords(
+@@ -968,7 +1013,28 @@ func (q *Querier) rowsToArrowRecords(
  		}
  
  		samples = append(samples, s)
 +	}
-+
+ 
 +	if err := rows.Err(); err != nil {
 +		return nil, fmt.Errorf("error iterating rows: %w", err)
 +	}
- 
++
 +	if appendResidual {
 +		residual, err := residualSample(rows, samples)
 +		if err != nil {
@@ -773,7 +936,7 @@ index 37c9128..d45b8a4 100644
  		// Collect locations that need symbolization
  		for i := 0; i < len(s.addresses); i++ {
  			buildID := ""
-@@ -1015,20 +1068,6 @@ func (q *Querier) rowsToArrowRecords(
+@@ -1015,20 +1081,6 @@ func (q *Querier) rowsToArrowRecords(
  		}
  	}
  
@@ -795,7 +958,7 @@ index 37c9128..d45b8a4 100644
  	for buildID, addrMap := range locationIndex {
  		locs := make([]*profile.Location, 0, len(addrMap))
 diff --git a/pkg/parca/parca.go b/pkg/parca/parca.go
-index 9886789..d105eeb 100644
+index 98867897a..d105eeb99 100644
 --- a/pkg/parca/parca.go
 +++ b/pkg/parca/parca.go
 @@ -195,6 +195,8 @@ type FlagsClickHouse struct {

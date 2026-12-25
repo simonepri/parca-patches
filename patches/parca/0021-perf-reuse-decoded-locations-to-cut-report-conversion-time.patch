@@ -1,0 +1,749 @@
+From e1638a9332f117d20bcfd28686c3c10ac45e2d6c Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:00:42 +0000
+Subject: [PATCH] perf: reuse decoded Arrow locations within each record
+
+Report conversion allocates mappings, functions, locations and their
+strings for every frame, even when many stacks share the same frames.
+
+Cache full locations using dictionary indices and numeric fields. Let
+the flame graph table own copies of the metadata it rewrites.
+---
+ pkg/parcacol/arrow.go              | 117 +++++-----------------
+ pkg/parcacol/convert_bench_test.go | 121 ++++++++++++++++++++++
+ pkg/parcacol/convert_test.go       | 137 +++++++++++++++++++++++++
+ pkg/parcacol/location_decoder.go   | 155 +++++++++++++++++++++++++++++
+ pkg/query/flamegraph_table.go      |   5 +-
+ pkg/query/flamegraph_table_test.go |  66 +++++++-----
+ 6 files changed, 482 insertions(+), 119 deletions(-)
+ create mode 100644 pkg/parcacol/convert_bench_test.go
+ create mode 100644 pkg/parcacol/convert_test.go
+ create mode 100644 pkg/parcacol/location_decoder.go
+
+diff --git a/pkg/parcacol/arrow.go b/pkg/parcacol/arrow.go
+index 3a82d8669..f53a30a65 100644
+--- a/pkg/parcacol/arrow.go
++++ b/pkg/parcacol/arrow.go
+@@ -55,2 +55,4 @@ func NewArrowToProfileConverter(
+ 
++// Convert builds a profile whose locations, mappings and functions may be shared
++// by multiple samples. Report builders must treat them as read-only.
+ func (c *ArrowToProfileConverter) Convert(
+@@ -76,62 +78,3 @@ func (c *ArrowToProfileConverter) Convert(
+ 
+-		// Use name-based field lookup for location fields
+-		var address *array.Uint64
+-		var mappingStart, mappingLimit, mappingOffset *array.Uint64
+-		var mappingFile, mappingBuildID *array.Dictionary
+-		var mappingFileDict, mappingBuildIDDict *array.Binary
+-		var lines *array.List
+-
+-		locationType := location.DataType().(*arrow.StructType)
+-		for i := 0; i < locationType.NumFields(); i++ {
+-			field := locationType.Field(i)
+-			switch field.Name {
+-			case "address":
+-				address = location.Field(i).(*array.Uint64)
+-			case "mapping_start":
+-				mappingStart = location.Field(i).(*array.Uint64)
+-			case "mapping_limit":
+-				mappingLimit = location.Field(i).(*array.Uint64)
+-			case "mapping_offset":
+-				mappingOffset = location.Field(i).(*array.Uint64)
+-			case "mapping_file":
+-				mappingFile = location.Field(i).(*array.Dictionary)
+-				mappingFileDict = mappingFile.Dictionary().(*array.Binary)
+-			case "mapping_build_id":
+-				mappingBuildID = location.Field(i).(*array.Dictionary)
+-				mappingBuildIDDict = mappingBuildID.Dictionary().(*array.Binary)
+-			case "lines":
+-				lines = location.Field(i).(*array.List)
+-			}
+-		}
+-
+-		lineOffsets := lines.Offsets()[lines.Offset() : lines.Offset()+1+lines.Len()] // Adjust offsets by the data offset. This happens if this list is a slice of a larger list.
+-		line := lines.ListValues().(*array.Struct)
+-
+-		// Use name-based field lookup for line fields
+-		var lineNumber *array.Int64
+-		var lineFunctionName, lineFunctionSystemName, lineFunctionFilename *array.Dictionary
+-		var lineFunctionNameDict, lineFunctionSystemNameDict, lineFunctionFilenameDict *array.Binary
+-		var lineFunctionStartLine *array.Int64
+-
+-		lineType := line.DataType().(*arrow.StructType)
+-		for i := 0; i < lineType.NumFields(); i++ {
+-			field := lineType.Field(i)
+-			switch field.Name {
+-			case "line":
+-				lineNumber = line.Field(i).(*array.Int64)
+-			case "column":
+-				// Column field exists but not used in this code path
+-			case "function_name":
+-				lineFunctionName = line.Field(i).(*array.Dictionary)
+-				lineFunctionNameDict = lineFunctionName.Dictionary().(*array.Binary)
+-			case "function_system_name":
+-				lineFunctionSystemName = line.Field(i).(*array.Dictionary)
+-				lineFunctionSystemNameDict = lineFunctionSystemName.Dictionary().(*array.Binary)
+-			case "function_filename":
+-				lineFunctionFilename = line.Field(i).(*array.Dictionary)
+-				lineFunctionFilenameDict = lineFunctionFilename.Dictionary().(*array.Binary)
+-			case "function_start_line":
+-				lineFunctionStartLine = line.Field(i).(*array.Int64)
+-			}
+-		}
++		decoder := newLocationDecoder(location)
+ 
+@@ -173,3 +116,8 @@ func (c *ArrowToProfileConverter) Convert(
+ 			for j := int(lOffsetStart); j < int(lOffsetEnd); j++ {
+-				if locations.ListValues().IsNull(j) { // Ignore null locations; they have been filtered out.
++				if location.IsNull(j) {
++					continue
++				}
++				k, lineStart := decoder.fields(j)
++				if loc := decoder.locations[k]; loc != nil {
++					stacktrace = append(stacktrace, loc)
+ 					continue
+@@ -177,23 +125,12 @@ func (c *ArrowToProfileConverter) Convert(
+ 
+-				llOffsetStart := lineOffsets[j]
+-				llOffsetEnd := lineOffsets[j+1]
+-				lines := make([]profile.LocationLine, 0, llOffsetEnd-llOffsetStart)
+-
+-				for k := int(llOffsetStart); k < int(llOffsetEnd); k++ {
+-					name := ""
+-					if lineFunctionName.IsValid(k) {
+-						name = string(lineFunctionNameDict.Value(lineFunctionName.GetValueIndex(k)))
+-					}
+-					systemName := ""
+-					if lineFunctionSystemName.IsValid(k) {
+-						systemName = string(lineFunctionSystemNameDict.Value(lineFunctionSystemName.GetValueIndex(k)))
+-					}
+-					filename := ""
+-					if lineFunctionFilename.IsValid(k) {
+-						filename = string(lineFunctionFilenameDict.Value(lineFunctionFilename.GetValueIndex(k)))
+-					}
+-					startLine := int64(0)
+-					if lineFunctionStartLine.IsValid(k) {
+-						startLine = int64(lineFunctionStartLine.Value(k))
++				lines := make([]profile.LocationLine, 0, k.lineCount)
++				for i := range k.lineCount {
++					line := k.firstLine
++					if i > 0 {
++						line = decoder.lineFields(lineStart + i)
+ 					}
++					name := decoder.functionName.value(line.name)
++					systemName := decoder.functionSystemName.value(line.systemName)
++					filename := decoder.functionFile.value(line.filename)
++					startLine := line.startLine
+ 					var f *pb.Function
+@@ -209,3 +146,3 @@ func (c *ArrowToProfileConverter) Convert(
+ 					lines = append(lines, profile.LocationLine{
+-						Line:     int64(lineNumber.Value(k)),
++						Line:     line.line,
+ 						Function: f,
+@@ -214,13 +151,4 @@ func (c *ArrowToProfileConverter) Convert(
+ 
+-				start := mappingStart.Value(j)
+-				limit := mappingLimit.Value(j)
+-				offset := mappingOffset.Value(j)
+-				buildID := ""
+-				if mappingBuildID.IsValid(j) {
+-					buildID = string(mappingBuildIDDict.Value(mappingBuildID.GetValueIndex(j)))
+-				}
+-				file := ""
+-				if mappingFile.IsValid(j) {
+-					file = string(mappingFileDict.Value(mappingFile.GetValueIndex(j)))
+-				}
++				start, limit, offset := k.start, k.limit, k.offset
++				buildID, file := decoder.mappingBuildID.value(k.buildID), decoder.mappingFile.value(k.file)
+ 				var m *pb.Mapping
+@@ -238,3 +166,3 @@ func (c *ArrowToProfileConverter) Convert(
+ 				loc := &profile.Location{
+-					Address: address.Value(j),
++					Address: k.address,
+ 					Mapping: m,
+@@ -244,2 +172,3 @@ func (c *ArrowToProfileConverter) Convert(
+ 				stacktrace = append(stacktrace, loc)
++				decoder.locations[k] = loc
+ 			}
+diff --git a/pkg/parcacol/convert_bench_test.go b/pkg/parcacol/convert_bench_test.go
+new file mode 100644
+index 000000000..7b5daa18f
+--- /dev/null
++++ b/pkg/parcacol/convert_bench_test.go
+@@ -0,0 +1,121 @@
++// Copyright 2022-2026 The Parca Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package parcacol
++
++import (
++	"fmt"
++	"testing"
++
++	"github.com/apache/arrow-go/v18/arrow"
++	"github.com/apache/arrow-go/v18/arrow/array"
++	"github.com/apache/arrow-go/v18/arrow/memory"
++	"go.opentelemetry.io/otel/trace/noop"
++
++	"github.com/parca-dev/parca/pkg/kv"
++	"github.com/parca-dev/parca/pkg/profile"
++)
++
++func BenchmarkConvertLargeMerge(b *testing.B) {
++	const samples = 440_000
++	const depth = 104
++	const locations = 100_000
++
++	names := make([][]byte, 12_000)
++	systemNames := make([][]byte, len(names))
++	files := make([][]byte, 64)
++	buildIDs := make([][]byte, len(files))
++	for i := range names {
++		names[i] = fmt.Appendf(nil, "module::worker::process_sample_%d", i)
++		systemNames[i] = fmt.Appendf(nil, "_ZN6module6worker17process_sample_%dEv", i)
++	}
++	for i := range files {
++		files[i] = fmt.Appendf(nil, "/usr/lib/application/module_%d.so", i)
++		buildIDs[i] = fmt.Appendf(nil, "%040x", i)
++	}
++
++	makeBatch := func(first, end int) arrow.RecordBatch {
++		w := profile.NewWriter(memory.DefaultAllocator, nil)
++		defer w.Release()
++		w.RecordBuilder.Reserve(end - first)
++		w.Locations.Reserve((end - first) * depth)
++		w.Line.Reserve((end - first) * depth)
++		appendString := func(column *array.BinaryDictionaryBuilder, value []byte) {
++			if err := column.Append(value); err != nil {
++				b.Fatal(err)
++			}
++		}
++		appendLine := func(function int, line int64) {
++			w.Line.Append(true)
++			w.LineNumber.Append(line)
++			w.ColumnNumber.AppendNull()
++			appendString(w.FunctionName, names[function])
++			appendString(w.FunctionSystemName, systemNames[function])
++			appendString(w.FunctionFilename, files[function%len(files)])
++			w.FunctionStartLine.Append(int64(function % 100))
++		}
++		for i := first; i < end; i++ {
++			w.LocationsList.Append(true)
++			for frame := 0; frame < depth; frame++ {
++				index := (i + frame*997) % locations
++				if frame == depth-1 {
++					index = (index + i/locations) % locations
++				}
++				function := index % len(names)
++				w.Locations.Append(true)
++				if index%5 == 0 {
++					w.Addresses.Append(0)
++					w.MappingStart.AppendNull()
++					w.MappingLimit.AppendNull()
++					w.MappingOffset.AppendNull()
++					w.MappingFile.AppendNull()
++					w.MappingBuildID.AppendNull()
++				} else {
++					mapping := index % len(files)
++					start := uint64(mapping+1) << 24
++					w.Addresses.Append(start + uint64(index))
++					w.MappingStart.Append(start)
++					w.MappingLimit.Append(start + 1<<24)
++					w.MappingOffset.Append(0)
++					appendString(w.MappingFile, files[mapping])
++					appendString(w.MappingBuildID, buildIDs[mapping])
++				}
++				w.Lines.Append(true)
++				appendLine(function, int64(index+100))
++				if index%97 == 0 {
++					appendLine((function+1)%len(names), int64(index+110))
++				}
++			}
++			w.Value.Append(1)
++			w.Diff.Append(0)
++			w.TimeNanos.Append(0)
++			w.Period.Append(1)
++		}
++		return w.RecordBuilder.NewRecordBatch()
++	}
++	p := profile.Profile{Samples: []arrow.RecordBatch{makeBatch(0, samples/2), makeBatch(samples/2, samples)}}
++	defer p.Samples[0].Release()
++	defer p.Samples[1].Release()
++
++	c := NewArrowToProfileConverter(noop.NewTracerProvider().Tracer("bench"), kv.NewKeyMaker())
++	b.ReportAllocs()
++	for b.Loop() {
++		result, err := c.Convert(b.Context(), p)
++		if err != nil {
++			b.Fatal(err)
++		}
++		if len(result.Samples) != samples {
++			b.Fatalf("converted %d samples, want %d", len(result.Samples), samples)
++		}
++	}
++}
+diff --git a/pkg/parcacol/convert_test.go b/pkg/parcacol/convert_test.go
+new file mode 100644
+index 000000000..7dbbef9f5
+--- /dev/null
++++ b/pkg/parcacol/convert_test.go
+@@ -0,0 +1,137 @@
++// Copyright 2022-2026 The Parca Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package parcacol
++
++import (
++	"testing"
++
++	"github.com/apache/arrow-go/v18/arrow"
++	"github.com/apache/arrow-go/v18/arrow/memory"
++	"github.com/stretchr/testify/require"
++
++	pb "github.com/parca-dev/parca/gen/proto/go/parca/metastore/v1alpha1"
++	"github.com/parca-dev/parca/pkg/kv"
++	"github.com/parca-dev/parca/pkg/profile"
++)
++
++func TestConvertPreservesLocationsAcrossRecordDictionaries(t *testing.T) {
++	key := kv.NewKeyMaker()
++	native := func(line, limit int64, filename string) *profile.Location {
++		mapping := &pb.Mapping{Start: 0x100, Limit: uint64(limit), Offset: 0x10, File: filename, BuildId: "build"}
++		mapping.Id = key.MakeMappingID(mapping)
++		location := &profile.Location{
++			Address: 0x110,
++			Mapping: mapping,
++			Lines:   []profile.LocationLine{{Line: line}},
++		}
++		location.ID = key.MakeProfileLocationID(location)
++		return location
++	}
++	line := func(number int64, name string) profile.LocationLine {
++		f := &pb.Function{Name: name, SystemName: "_" + name, Filename: "source.py", StartLine: number - 1}
++		f.Id = key.MakeFunctionID(f)
++		return profile.LocationLine{Line: number, Function: f}
++	}
++	interpreted := func(lines ...profile.LocationLine) *profile.Location {
++		location := &profile.Location{Lines: append([]profile.LocationLine{}, lines...)}
++		location.ID = key.MakeProfileLocationID(location)
++		return location
++	}
++
++	a := native(17, 0x200, "first.so")
++	b := native(19, 0x201, "second.so")
++	require.Equal(t, a.ID, b.ID)
++	inlineA := interpreted(line(20, "child"), line(70, "caller"))
++	inlineB := interpreted(line(20, "child"), line(71, "other"))
++	unresolved := interpreted()
++	empty := &profile.SymbolizedSample{Locations: []*profile.Location{}, Label: map[string]string{}}
++	first := &profile.SymbolizedSample{
++		Locations: []*profile.Location{a, inlineA, inlineA, inlineB, b, unresolved},
++		Value:     7, DiffValue: -2, Label: map[string]string{"service": "first"},
++	}
++	second := &profile.SymbolizedSample{
++		Locations: []*profile.Location{b, inlineB, inlineA, a},
++		Value:     5, DiffValue: 3, Label: map[string]string{"service": "second"},
++	}
++	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
++	t.Cleanup(func() { mem.AssertSize(t, 0) })
++
++	write := func(samples ...*profile.SymbolizedSample) arrow.RecordBatch {
++		w := profile.NewWriter(mem, []string{"service"})
++		defer w.Release()
++		for _, sample := range samples {
++			w.LocationsList.Append(true)
++			for _, loc := range sample.Locations {
++				w.Locations.Append(true)
++				w.Addresses.Append(loc.Address)
++				if loc.Mapping == nil {
++					w.MappingStart.AppendNull()
++					w.MappingLimit.AppendNull()
++					w.MappingOffset.AppendNull()
++					w.MappingFile.AppendNull()
++					w.MappingBuildID.AppendNull()
++				} else {
++					w.MappingStart.Append(loc.Mapping.Start)
++					w.MappingLimit.Append(loc.Mapping.Limit)
++					w.MappingOffset.Append(loc.Mapping.Offset)
++					require.NoError(t, w.MappingFile.Append([]byte(loc.Mapping.File)))
++					require.NoError(t, w.MappingBuildID.Append([]byte(loc.Mapping.BuildId)))
++				}
++				w.Lines.Append(len(loc.Lines) != 0)
++				for _, line := range loc.Lines {
++					w.Line.Append(true)
++					w.LineNumber.Append(line.Line)
++					w.ColumnNumber.AppendNull()
++					if line.Function == nil {
++						w.FunctionName.AppendNull()
++						require.NoError(t, w.FunctionSystemName.Append([]byte{}))
++						w.FunctionFilename.AppendNull()
++						w.FunctionStartLine.AppendNull()
++					} else {
++						require.NoError(t, w.FunctionName.Append([]byte(line.Function.Name)))
++						require.NoError(t, w.FunctionSystemName.Append([]byte(line.Function.SystemName)))
++						require.NoError(t, w.FunctionFilename.Append([]byte(line.Function.Filename)))
++						w.FunctionStartLine.Append(line.Function.StartLine)
++					}
++				}
++			}
++			if sample == first {
++				w.Locations.AppendNull()
++			}
++			if label, ok := sample.Label["service"]; ok {
++				require.NoError(t, w.LabelBuildersMap["service"].Append([]byte(label)))
++			} else {
++				w.LabelBuildersMap["service"].AppendNull()
++			}
++			w.Value.Append(sample.Value)
++			w.Diff.Append(sample.DiffValue)
++			w.TimeNanos.Append(0)
++			w.Period.Append(1)
++		}
++		return w.RecordBuilder.NewRecordBatch()
++	}
++
++	batch := write(empty, first, empty)
++	sliced := batch.NewSlice(1, 3)
++	batch.Release()
++	other := write(second)
++	meta := profile.Meta{Name: "cpu", Period: 1}
++	actual, err := NewArrowToProfileConverter(nil, key).Convert(t.Context(),
++		profile.Profile{Meta: meta, Samples: []arrow.RecordBatch{sliced, other}})
++	sliced.Release()
++	other.Release()
++
++	require.NoError(t, err)
++	require.Equal(t, profile.OldProfile{Meta: meta, Samples: []*profile.SymbolizedSample{first, empty, second}}, actual)
++}
+diff --git a/pkg/parcacol/location_decoder.go b/pkg/parcacol/location_decoder.go
+new file mode 100644
+index 000000000..8970ed649
+--- /dev/null
++++ b/pkg/parcacol/location_decoder.go
+@@ -0,0 +1,155 @@
++// Copyright 2022-2026 The Parca Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package parcacol
++
++import (
++	"encoding/binary"
++
++	"github.com/apache/arrow-go/v18/arrow"
++	"github.com/apache/arrow-go/v18/arrow/array"
++
++	"github.com/parca-dev/parca/pkg/profile"
++)
++
++type locationDecoder struct {
++	address, mappingStart, mappingLimit, mappingOffset *array.Uint64
++	mappingFile, mappingBuildID                        dictionaryStrings
++	lines                                              *array.List
++	lineNumber, functionStartLine                      *array.Int64
++	functionName, functionSystemName, functionFile     dictionaryStrings
++
++	locations  map[locationFields]*profile.Location
++	extraLines []byte
++}
++
++type locationFields struct {
++	address, start, limit, offset uint64
++	file, buildID                 int
++	lineCount                     int
++	firstLine                     lineFields
++	inlineLines                   string
++}
++
++type lineFields struct {
++	line, startLine            int64
++	name, systemName, filename int
++}
++
++func newLocationDecoder(locations *array.Struct) *locationDecoder {
++	d := &locationDecoder{locations: make(map[locationFields]*profile.Location)}
++	for i, field := range locations.DataType().(*arrow.StructType).Fields() {
++		switch field.Name {
++		case "address":
++			d.address = locations.Field(i).(*array.Uint64)
++		case "mapping_start":
++			d.mappingStart = locations.Field(i).(*array.Uint64)
++		case "mapping_limit":
++			d.mappingLimit = locations.Field(i).(*array.Uint64)
++		case "mapping_offset":
++			d.mappingOffset = locations.Field(i).(*array.Uint64)
++		case "mapping_file":
++			d.mappingFile = readDictionaryStrings(locations.Field(i).(*array.Dictionary))
++		case "mapping_build_id":
++			d.mappingBuildID = readDictionaryStrings(locations.Field(i).(*array.Dictionary))
++		case "lines":
++			d.lines = locations.Field(i).(*array.List)
++		}
++	}
++	lines := d.lines.ListValues().(*array.Struct)
++	for i, field := range lines.DataType().(*arrow.StructType).Fields() {
++		switch field.Name {
++		case "line":
++			d.lineNumber = lines.Field(i).(*array.Int64)
++		case "function_name":
++			d.functionName = readDictionaryStrings(lines.Field(i).(*array.Dictionary))
++		case "function_system_name":
++			d.functionSystemName = readDictionaryStrings(lines.Field(i).(*array.Dictionary))
++		case "function_filename":
++			d.functionFile = readDictionaryStrings(lines.Field(i).(*array.Dictionary))
++		case "function_start_line":
++			d.functionStartLine = lines.Field(i).(*array.Int64)
++		}
++	}
++	return d
++}
++
++func (d *locationDecoder) fields(row int) (locationFields, int) {
++	lineStart, lineEnd := d.lines.ValueOffsets(row)
++	k := locationFields{
++		address:   d.address.Value(row),
++		start:     d.mappingStart.Value(row),
++		limit:     d.mappingLimit.Value(row),
++		offset:    d.mappingOffset.Value(row),
++		file:      d.mappingFile.index(row),
++		buildID:   d.mappingBuildID.index(row),
++		lineCount: int(lineEnd - lineStart),
++	}
++	if k.lineCount > 0 {
++		k.firstLine = d.lineFields(int(lineStart))
++	}
++	if k.lineCount > 1 {
++		d.extraLines = d.extraLines[:0]
++		for i := int(lineStart) + 1; i < int(lineEnd); i++ {
++			line := d.lineFields(i)
++			d.extraLines = binary.AppendVarint(d.extraLines, line.line)
++			d.extraLines = binary.AppendVarint(d.extraLines, line.startLine)
++			d.extraLines = binary.AppendVarint(d.extraLines, int64(line.name))
++			d.extraLines = binary.AppendVarint(d.extraLines, int64(line.systemName))
++			d.extraLines = binary.AppendVarint(d.extraLines, int64(line.filename))
++		}
++		k.inlineLines = string(d.extraLines)
++	}
++	return k, int(lineStart)
++}
++
++func (d *locationDecoder) lineFields(row int) lineFields {
++	line := lineFields{
++		line:       d.lineNumber.Value(row),
++		name:       d.functionName.index(row),
++		systemName: d.functionSystemName.index(row),
++		filename:   d.functionFile.index(row),
++	}
++	if d.functionStartLine.IsValid(row) {
++		line.startLine = d.functionStartLine.Value(row)
++	}
++	return line
++}
++
++type dictionaryStrings struct {
++	column *array.Dictionary
++	values []string
++}
++
++func readDictionaryStrings(column *array.Dictionary) dictionaryStrings {
++	binaryValues := column.Dictionary().(*array.Binary)
++	values := make([]string, binaryValues.Len())
++	for i := range values {
++		values[i] = string(binaryValues.Value(i))
++	}
++	return dictionaryStrings{column: column, values: values}
++}
++
++func (d dictionaryStrings) index(row int) int {
++	if d.column.IsNull(row) {
++		return -1
++	}
++	return d.column.GetValueIndex(row)
++}
++
++func (d dictionaryStrings) value(index int) string {
++	if index < 0 {
++		return ""
++	}
++	return d.values[index]
++}
+diff --git a/pkg/query/flamegraph_table.go b/pkg/query/flamegraph_table.go
+index 2c687742c..c8b958a16 100644
+--- a/pkg/query/flamegraph_table.go
++++ b/pkg/query/flamegraph_table.go
+@@ -21,2 +21,3 @@ import (
+ 	"go.opentelemetry.io/otel/trace"
++	"google.golang.org/protobuf/proto"
+ 
+@@ -250,4 +251,2 @@ func (c *tableConverter) AddMapping(m *metastorev1alpha1.Mapping) uint32 {
+ 	if i, ok := c.mappingsIndex[m.Id]; ok {
+-		m.File = ""
+-		m.BuildId = ""
+ 		return i
+@@ -255,2 +254,3 @@ func (c *tableConverter) AddMapping(m *metastorev1alpha1.Mapping) uint32 {
+ 
++	m = proto.CloneOf(m)
+ 	// Reference strings in the string table
+@@ -315,2 +315,3 @@ func (c *tableConverter) AddFunction(f *metastorev1alpha1.Function) uint32 {
+ 
++	f = proto.CloneOf(f)
+ 	// Reference strings in the string table
+diff --git a/pkg/query/flamegraph_table_test.go b/pkg/query/flamegraph_table_test.go
+index 6b00c1d07..846a53640 100644
+--- a/pkg/query/flamegraph_table_test.go
++++ b/pkg/query/flamegraph_table_test.go
+@@ -22,2 +22,3 @@ import (
+ 	"github.com/apache/arrow-go/v18/arrow/memory"
++	"github.com/google/go-cmp/cmp"
+ 	pprofprofile "github.com/google/pprof/profile"
+@@ -26,2 +27,3 @@ import (
+ 	"google.golang.org/protobuf/proto"
++	"google.golang.org/protobuf/testing/protocmp"
+ 
+@@ -122,6 +124,6 @@ func TestGenerateFlamegraphTable(t *testing.T) {
+ 	}, fg.Locations)
+-	require.Equal(t, []*metastorepb.Mapping{
++	require.Empty(t, cmp.Diff([]*metastorepb.Mapping{
+ 		{BuildIdStringIndex: 0, FileStringIndex: 1},
+-	}, fg.Mapping)
+-	require.Equal(t, []*metastorepb.Function{
++	}, fg.Mapping, protocmp.Transform()))
++	require.Empty(t, cmp.Diff([]*metastorepb.Function{
+ 		{NameStringIndex: 2, SystemNameStringIndex: 0, FilenameStringIndex: 0},
+@@ -131,3 +133,3 @@ func TestGenerateFlamegraphTable(t *testing.T) {
+ 		{NameStringIndex: 6, SystemNameStringIndex: 0, FilenameStringIndex: 0},
+-	}, fg.Function)
++	}, fg.Function, protocmp.Transform()))
+ 
+@@ -250,6 +252,6 @@ func TestGenerateFlamegraphTableTrimming(t *testing.T) {
+ 	}, fg.Locations)
+-	require.Equal(t, []*metastorepb.Mapping{
++	require.Empty(t, cmp.Diff([]*metastorepb.Mapping{
+ 		{BuildIdStringIndex: 0, FileStringIndex: 1},
+-	}, fg.Mapping)
+-	require.Equal(t, []*metastorepb.Function{
++	}, fg.Mapping, protocmp.Transform()))
++	require.Empty(t, cmp.Diff([]*metastorepb.Function{
+ 		{NameStringIndex: 2, SystemNameStringIndex: 0, FilenameStringIndex: 0},
+@@ -258,3 +260,3 @@ func TestGenerateFlamegraphTableTrimming(t *testing.T) {
+ 		nil, nil, nil,
+-	}, fg.Function)
++	}, fg.Function, protocmp.Transform()))
+ 
+@@ -370,7 +372,7 @@ func TestGenerateFlamegraphTableMergeMappings(t *testing.T) {
+ 
+-	require.Equal(t, []*metastorepb.Mapping{
++	require.Empty(t, cmp.Diff([]*metastorepb.Mapping{
+ 		{BuildIdStringIndex: 0, FileStringIndex: 1},
+ 		{BuildIdStringIndex: 0, FileStringIndex: 3},
+-	}, fg.Mapping)
+-	require.Equal(t, []*metastorepb.Function{{
++	}, fg.Mapping, protocmp.Transform()))
++	require.Empty(t, cmp.Diff([]*metastorepb.Function{{
+ 		NameStringIndex:       2,
+@@ -378,3 +380,3 @@ func TestGenerateFlamegraphTableMergeMappings(t *testing.T) {
+ 		FilenameStringIndex:   0,
+-	}}, fg.Function)
++	}}, fg.Function, protocmp.Transform()))
+ 
+@@ -530,3 +532,3 @@ func TestGenerateFlamegraphTableWithInlined(t *testing.T) {
+ 
+-	require.Equal(t, []*metastorepb.Mapping{}, fg.GetMapping())
++	require.Empty(t, fg.GetMapping())
+ 
+@@ -543,3 +545,3 @@ func TestGenerateFlamegraphTableWithInlined(t *testing.T) {
+ 
+-	require.Equal(t, []*metastorepb.Function{{
++	require.Empty(t, cmp.Diff([]*metastorepb.Function{{
+ 		NameStringIndex:       1,
+@@ -559,3 +561,3 @@ func TestGenerateFlamegraphTableWithInlined(t *testing.T) {
+ 		FilenameStringIndex:   6,
+-	}}, fg.GetFunction())
++	}}, fg.GetFunction(), protocmp.Transform()))
+ 
+@@ -688,3 +690,3 @@ func TestGenerateFlamegraphTableWithInlinedExisting(t *testing.T) {
+ 
+-	require.Equal(t, []*metastorepb.Function{{
++	require.Empty(t, cmp.Diff([]*metastorepb.Function{{
+ 		NameStringIndex:       1,
+@@ -704,3 +706,3 @@ func TestGenerateFlamegraphTableWithInlinedExisting(t *testing.T) {
+ 		FilenameStringIndex:   6,
+-	}}, fg.GetFunction())
++	}}, fg.GetFunction(), protocmp.Transform()))
+ 
+@@ -1077,6 +1079,6 @@ func TestFlamegraphTrimmingAndFiltering(t *testing.T) {
+ 	}, fg.Locations)
+-	require.Equal(t, []*metastorepb.Mapping{
++	require.Empty(t, cmp.Diff([]*metastorepb.Mapping{
+ 		{BuildIdStringIndex: 0, FileStringIndex: 1},
+-	}, fg.Mapping)
+-	require.Equal(t, []*metastorepb.Function{
++	}, fg.Mapping, protocmp.Transform()))
++	require.Empty(t, cmp.Diff([]*metastorepb.Function{
+ 		{NameStringIndex: 2, SystemNameStringIndex: 0, FilenameStringIndex: 0},
+@@ -1087,3 +1089,3 @@ func TestFlamegraphTrimmingAndFiltering(t *testing.T) {
+ 		nil,
+-	}, fg.Function)
++	}, fg.Function, protocmp.Transform()))
+ 
+@@ -1138,3 +1140,10 @@ func TestTableConverterMapping(t *testing.T) {
+ 	out := tc.GetMapping(index)
+-	require.Equal(t, in, out)
++	require.Equal(t, in.Id, out.Id)
++	require.Empty(t, out.File)
++	require.Empty(t, out.BuildId)
++	require.Equal(t, "file", tc.GetString(out.FileStringIndex))
++	require.Equal(t, "build", tc.GetString(out.BuildIdStringIndex))
++	require.Equal(t, index, tc.AddMapping(in))
++	require.Equal(t, "file", in.File)
++	require.Equal(t, "build", in.BuildId)
+ }
+@@ -1157,3 +1166,14 @@ func TestTableConverterFunction(t *testing.T) {
+ 	out := tc.GetFunction(index)
+-	require.Equal(t, in, out)
++	require.Equal(t, in.Id, out.Id)
++	require.Equal(t, in.StartLine, out.StartLine)
++	require.Empty(t, out.Name)
++	require.Empty(t, out.SystemName)
++	require.Empty(t, out.Filename)
++	require.Equal(t, "name", tc.GetString(out.NameStringIndex))
++	require.Equal(t, "systemname", tc.GetString(out.SystemNameStringIndex))
++	require.Equal(t, "filename", tc.GetString(out.FilenameStringIndex))
++	require.Equal(t, index, tc.AddFunction(in))
++	require.Equal(t, "name", in.Name)
++	require.Equal(t, "systemname", in.SystemName)
++	require.Equal(t, "filename", in.Filename)
+ }
+-- 
+2.53.0
+
