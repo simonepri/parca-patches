@@ -1,6 +1,6 @@
-From 93b684f398f139fd225b96974b7d1fb8523c89b9 Mon Sep 17 00:00:00 2001
+From d3fbd5d16feb1e4854eb66535914e37f11b58a54 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Fri, 25 Dec 2026 23:59:50 +0000
+Date: Sat, 26 Dec 2026 14:45:47 +0000
 Subject: [PATCH] fix: retry ClickHouse inserts on broken connections
 
 A connection can break during a ClickHouse restart, causing Parca to
@@ -8,14 +8,15 @@ drop an upload before it sends any rows.
 
 Retry once when preparing a batch fails because the connection broke
 or when the driver guarantees that the first send did not write rows.
+Log the stage, attempt number, and triggering error before retrying.
 Expose the connection lifetime so operators can recycle the pool
 sooner.
 ---
  pkg/clickhouse/client.go              |   4 +-
- pkg/clickhouse/ingester.go            |  64 +++++++++--
- pkg/clickhouse/ingester_retry_test.go | 155 ++++++++++++++++++++++++++
+ pkg/clickhouse/ingester.go            |  68 ++++++++--
+ pkg/clickhouse/ingester_retry_test.go | 178 ++++++++++++++++++++++++++
  pkg/parca/parca.go                    |   2 +
- 4 files changed, 214 insertions(+), 11 deletions(-)
+ 4 files changed, 242 insertions(+), 10 deletions(-)
  create mode 100644 pkg/clickhouse/ingester_retry_test.go
 
 diff --git a/pkg/clickhouse/client.go b/pkg/clickhouse/client.go
@@ -41,7 +42,7 @@ index a5bcb0b..acb4770 100644
  	if cfg.Secure {
  		opts.TLS = &tls.Config{}
 diff --git a/pkg/clickhouse/ingester.go b/pkg/clickhouse/ingester.go
-index ff77487..2328be5 100644
+index ff77487..400d72e 100644
 --- a/pkg/clickhouse/ingester.go
 +++ b/pkg/clickhouse/ingester.go
 @@ -15,9 +15,15 @@ package clickhouse
@@ -60,34 +61,39 @@ index ff77487..2328be5 100644
  	"github.com/apache/arrow-go/v18/arrow"
  	"github.com/apache/arrow-go/v18/arrow/array"
  	"github.com/dennwc/varint"
-@@ -60,16 +66,21 @@ func (i *Ingester) Ingest(ctx context.Context, record arrow.RecordBatch) error {
+@@ -60,16 +66,27 @@ func (i *Ingester) Ingest(ctx context.Context, record arrow.RecordBatch) error {
  		return nil
  	}
  
 -	// A request whose caller has gone needs no ClickHouse connection.
 -	if err := ctx.Err(); err != nil {
--		return err
-+	retry, err := i.ingestBatch(ctx, record)
-+	if retry {
-+		_, err = i.ingestBatch(ctx, record)
++	stage, retry, err := i.ingestBatch(ctx, record)
++	if !retry {
+ 		return err
  	}
++	if ctxErr := ctx.Err(); ctxErr != nil {
++		return ctxErr
++	}
+ 
++	level.Warn(i.logger).Log("msg", "retrying ClickHouse insert", "stage", stage, "attempt", 2, "err", err)
++	_, _, err = i.ingestBatch(ctx, record)
 +	return err
 +}
- 
-+func (i *Ingester) ingestBatch(ctx context.Context, record arrow.RecordBatch) (retry bool, err error) {
++
++func (i *Ingester) ingestBatch(ctx context.Context, record arrow.RecordBatch) (stage string, retry bool, err error) {
 +	if err := ctx.Err(); err != nil {
-+		return false, err
++		return "", false, err
 +	}
  	batch, err := i.client.PrepareBatch(ctx, InsertSQL(i.client.Database(), i.client.Table()))
  	if err != nil {
 -		return fmt.Errorf("failed to prepare batch: %w", err)
-+		return retryablePrepareError(err), fmt.Errorf("failed to prepare batch: %w", err)
++		return "prepare", retryablePrepareError(err), fmt.Errorf("failed to prepare batch: %w", err)
  	}
 -	// Abort returns the batch's connection to the pool on every path that does not reach Send.
  	sent := false
  	defer func() {
  		if !sent {
-@@ -102,11 +113,12 @@ func (i *Ingester) Ingest(ctx context.Context, record arrow.RecordBatch) error {
+@@ -102,11 +119,12 @@ func (i *Ingester) Ingest(ctx context.Context, record arrow.RecordBatch) error {
  	}
  
  	pending := 0
@@ -97,23 +103,23 @@ index ff77487..2328be5 100644
  		if row%cancelCheckRows == 0 {
  			if err := ctx.Err(); err != nil {
 -				return err
-+				return false, err
++				return "", false, err
  			}
  		}
  
-@@ -163,24 +175,56 @@ func (i *Ingester) Ingest(ctx context.Context, record arrow.RecordBatch) error {
+@@ -163,24 +181,56 @@ func (i *Ingester) Ingest(ctx context.Context, record arrow.RecordBatch) error {
  		)
  		if err != nil {
  			level.Error(i.logger).Log("msg", "failed to append row to batch", "err", err)
 -			return fmt.Errorf("failed to append row to batch: %w", err)
-+			return false, fmt.Errorf("failed to append row to batch: %w", err)
++			return "", false, fmt.Errorf("failed to append row to batch: %w", err)
  		}
  
  		pending += rowSize(name, sampleType, sampleUnit, periodType, periodUnit, labels, stacktraceData)
  		if pending >= i.flushBytes {
  			if err := batch.Flush(); err != nil {
 -				return fmt.Errorf("failed to flush batch: %w", err)
-+				return !flushed && retryableFirstSendError(err), fmt.Errorf("failed to flush batch: %w", err)
++				return "first_send", !flushed && retryableFirstSendError(err), fmt.Errorf("failed to flush batch: %w", err)
  			}
 +			flushed = true
  			pending = 0
@@ -121,16 +127,16 @@ index ff77487..2328be5 100644
  	}
  
 +	if err := ctx.Err(); err != nil {
-+		return false, err
++		return "", false, err
 +	}
  	sent = true
  	if err := batch.Send(); err != nil {
 -		return fmt.Errorf("failed to send batch: %w", err)
-+		return !flushed && retryableFirstSendError(err), fmt.Errorf("failed to send batch: %w", err)
++		return "first_send", !flushed && retryableFirstSendError(err), fmt.Errorf("failed to send batch: %w", err)
  	}
  
 -	return nil
-+	return false, nil
++	return "", false, nil
 +}
 +
 +func retryablePrepareError(err error) bool {
@@ -164,10 +170,10 @@ index ff77487..2328be5 100644
  // rowSize estimates how many bytes a row adds to a ClickHouse block: the string lengths plus 8 bytes for every
 diff --git a/pkg/clickhouse/ingester_retry_test.go b/pkg/clickhouse/ingester_retry_test.go
 new file mode 100644
-index 0000000..4db180e
+index 0000000..493531f
 --- /dev/null
 +++ b/pkg/clickhouse/ingester_retry_test.go
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,178 @@
 +// Copyright 2024-2026 The Parca Authors
 +// Licensed under the Apache License, Version 2.0 (the "License");
 +// you may not use this file except in compliance with the License.
@@ -184,6 +190,7 @@ index 0000000..4db180e
 +package clickhouse
 +
 +import (
++	"cmp"
 +	"context"
 +	sqldriver "database/sql/driver"
 +	"fmt"
@@ -200,6 +207,7 @@ index 0000000..4db180e
 +	"github.com/apache/arrow-go/v18/arrow/array"
 +	"github.com/apache/arrow-go/v18/arrow/memory"
 +	"github.com/go-kit/log"
++	"github.com/go-kit/log/level"
 +	"github.com/stretchr/testify/require"
 +
 +	"github.com/parca-dev/parca/pkg/profile"
@@ -221,23 +229,24 @@ index 0000000..4db180e
 +		wantErr             error
 +		wantAttempts        int
 +		wantRows            []int64
++		wantRetryStage      string
 +	}{
-+		{name: "broken connection during prepare", prepareErr: reset, wantAttempts: 2, wantRows: []int64{42}},
-+		{name: "EOF during prepare", prepareErr: io.EOF, wantAttempts: 2, wantRows: []int64{42}},
-+		{name: "shutdown during prepare", prepareErr: shutdown, wantAttempts: 2, wantRows: []int64{42}},
-+		{name: "server network error during prepare", prepareErr: &ch.Exception{Code: 210}, wantAttempts: 2, wantRows: []int64{42}},
++		{name: "broken connection during prepare", prepareErr: reset, wantAttempts: 2, wantRows: []int64{42}, wantRetryStage: "prepare"},
++		{name: "EOF during prepare", prepareErr: io.EOF, wantAttempts: 2, wantRows: []int64{42}, wantRetryStage: "prepare"},
++		{name: "shutdown during prepare", prepareErr: shutdown, wantAttempts: 2, wantRows: []int64{42}, wantRetryStage: "prepare"},
++		{name: "server network error during prepare", prepareErr: &ch.Exception{Code: 210}, wantAttempts: 2, wantRows: []int64{42}, wantRetryStage: "prepare"},
 +		{name: "non-transient server exception", prepareErr: unknownTable, wantErr: unknownTable, wantAttempts: 1},
-+		{name: "bad connection during first send", sendErr: badConn, wantAttempts: 2, wantRows: []int64{42}},
++		{name: "bad connection during first send", sendErr: badConn, wantAttempts: 2, wantRows: []int64{42}, wantRetryStage: "first_send"},
 +		{name: "lost acknowledgment", sendErr: io.EOF, wantErr: io.EOF, wantAttempts: 1, wantRows: []int64{42}},
 +		{name: "shutdown after rows were sent", sendErr: shutdown, wantErr: shutdown, wantAttempts: 1, wantRows: []int64{42}},
-+		{name: "bad connection during first flush", flush: true, flushErr: badConn, wantAttempts: 2, wantRows: []int64{42}},
++		{name: "bad connection during first flush", flush: true, flushErr: badConn, wantAttempts: 2, wantRows: []int64{42}, wantRetryStage: "first_send"},
 +		{name: "ambiguous first flush", flush: true, flushErr: io.EOF, wantErr: io.EOF, wantAttempts: 1, wantRows: []int64{42}},
 +		{name: "bad connection after successful flush", flush: true, sendErr: badConn, wantErr: badConn, wantAttempts: 1, wantRows: []int64{42}},
 +		{name: "canceled while preparing", prepareErr: reset, cancelDuringPrepare: true, wantErr: context.Canceled, wantAttempts: 1},
 +		{name: "driver reports deadline", prepareErr: &net.OpError{Op: "read", Err: context.DeadlineExceeded}, wantErr: context.DeadlineExceeded, wantAttempts: 1},
 +		{name: "driver socket timeout", prepareErr: os.ErrDeadlineExceeded, wantErr: os.ErrDeadlineExceeded, wantAttempts: 1},
 +		{name: "deadline expired before preparing", deadlineExpired: true, wantErr: context.DeadlineExceeded},
-+		{name: "second connection also broken", prepareErr: reset, failBothAttempts: true, wantErr: reset, wantAttempts: 2},
++		{name: "second connection also broken", prepareErr: reset, failBothAttempts: true, wantErr: reset, wantAttempts: 2, wantRetryStage: "prepare"},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -272,7 +281,12 @@ index 0000000..4db180e
 +			defer record.Release()
 +
 +			client := &Client{conn: conn, inserts: make(chan struct{}, 1)}
-+			ingester := NewIngester(log.NewNopLogger(), client)
++			var entries [][]any
++			logger := log.LoggerFunc(func(keyvals ...any) error {
++				entries = append(entries, keyvals)
++				return nil
++			})
++			ingester := NewIngester(logger, client)
 +			if tc.flush {
 +				ingester.flushBytes = 1
 +			}
@@ -280,6 +294,21 @@ index 0000000..4db180e
 +			require.Equal(t, tc.wantAttempts, attempts)
 +			require.Equal(t, tc.wantRows, inserted)
 +			require.Empty(t, client.inserts)
++			if tc.wantRetryStage == "" {
++				require.Empty(t, entries)
++				return
++			}
++
++			require.Len(t, entries, 1)
++			require.Len(t, entries[0], 10)
++			require.Equal(t, []any{
++				"level", level.WarnValue(),
++				"msg", "retrying ClickHouse insert",
++				"stage", tc.wantRetryStage,
++				"attempt", 2,
++				"err",
++			}, entries[0][:9])
++			require.ErrorIs(t, entries[0][9].(error), cmp.Or(tc.prepareErr, tc.flushErr, tc.sendErr))
 +		})
 +	}
 +}
