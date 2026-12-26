@@ -562,6 +562,3 @@ index 1fa5528b..05014153 100644
 +	assert.NotSame(t, f, g)
 +	assert.False(t, g.removed)
 +}
--- 
-2.53.0
-

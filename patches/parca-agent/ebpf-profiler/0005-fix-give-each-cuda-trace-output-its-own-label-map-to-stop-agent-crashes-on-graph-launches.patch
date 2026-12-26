@@ -1,4 +1,4 @@
-From 0a7553f53315a0fffb6b93d3fa9a1d827162fdee Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 20:25:36 +0000
 Subject: [PATCH] gpu: give each CUDA trace output its own label map
@@ -18,7 +18,7 @@ after it is created.
  create mode 100644 interpreter/gpu/labels_test.go
 
 diff --git a/interpreter/gpu/cuda.go b/interpreter/gpu/cuda.go
-index ed357d87..238af7ab 100644
+index 581fd9f6..409f9f3e 100644
 --- a/interpreter/gpu/cuda.go
 +++ b/interpreter/gpu/cuda.go
 @@ -3,6 +3,7 @@ package gpu // import "go.opentelemetry.io/ebpf-profiler/interpreter/gpu"
@@ -29,7 +29,7 @@ index ed357d87..238af7ab 100644
  	"os"
  	"strconv"
  	"strings"
-@@ -995,8 +996,6 @@ func (f *gpuTraceFixer) prepTrace(trace *libpf.Trace, meta *samples.TraceEventMe
+@@ -1093,8 +1094,6 @@ func (f *gpuTraceFixer) prepTrace(trace *libpf.Trace, meta *samples.TraceEventMe
  		// Graphs can have many kernels with same correlation ID.
  		// Copy Trace (Frames differ per kernel, Hash differs) and Meta (ContextValues differ)
  		// since the original stays in the map for future timing events.
@@ -38,7 +38,7 @@ index ed357d87..238af7ab 100644
  		traceCopy := *trace
  		traceCopy.Frames = make(libpf.Frames, len(trace.Frames))
  		copy(traceCopy.Frames, trace.Frames)
-@@ -1006,9 +1005,13 @@ func (f *gpuTraceFixer) prepTrace(trace *libpf.Trace, meta *samples.TraceEventMe
+@@ -1104,9 +1103,13 @@ func (f *gpuTraceFixer) prepTrace(trace *libpf.Trace, meta *samples.TraceEventMe
  	}
  
  	out.Meta.ContextValues = []uint64{ev.End - ev.Start}
@@ -133,6 +133,3 @@ index 00000000..d82c6b78
 +	assert.Equal(t, map[libpf.String]libpf.String{libpf.Intern("app"): libpf.Intern("x")}, trace.CustomLabels,
 +		"the stored trace's labels must not change")
 +}
--- 
-2.53.0
-
