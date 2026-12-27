@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 16:25:11 +0000
+Date: Sun, 27 Dec 2026 16:32:09 +0000
 Subject: [PATCH] perf: detach CUPTI between short attached periods
 
 CUPTI launch callbacks and kernel activity keep adding host time until
@@ -17,7 +17,7 @@ Upstream-head: 32310afb4bcec912ff52cddb7c9130ed33a19eb3
  src/attach_cycle.h             |  92 ++++++++
  src/correlation_filter.cpp     |  11 +
  src/correlation_filter.h       |   5 +
- src/cupti.cpp                  | 389 +++++++++++++++++++++++++++------
+ src/cupti.cpp                  | 393 ++++++++++++++++++++++++++++-----
  src/env_config.cpp             |  23 ++
  src/graph_launches.cpp         |   7 +
  src/graph_launches.h           |   5 +
@@ -29,7 +29,7 @@ Upstream-head: 32310afb4bcec912ff52cddb7c9130ed33a19eb3
  test/test-attach-cycle.sh      | 115 ++++++++++
  test/test_attach_cycle.cpp     | 112 ++++++++++
  test/test_cupti_prof.c         |  18 ++
- 17 files changed, 796 insertions(+), 64 deletions(-)
+ 17 files changed, 800 insertions(+), 64 deletions(-)
  create mode 100644 src/attach_cycle.h
  create mode 100755 test/test-attach-cycle.sh
  create mode 100644 test/test_attach_cycle.cpp
@@ -256,7 +256,7 @@ index 995764b..418f899 100644
  private:
    std::unordered_map<uint32_t, GraphCorrelationEntry> map_;
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index e8c69f3..5e85c79 100644
+index e8c69f3..d23c28a 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -9,10 +9,12 @@
@@ -471,7 +471,7 @@ index e8c69f3..5e85c79 100644
    // PCSampling::reattachCupti: on the launching thread, inside its launch
    // callback, with the gate closed. Detaches CUPTI (cuptiFinalize), so that
    // the PC sampling set up next learns every loaded module (pc_sampling.h).
-@@ -1455,27 +1483,209 @@ private:
+@@ -1455,27 +1483,213 @@ private:
      return true;
    }
  
@@ -549,6 +549,8 @@ index e8c69f3..5e85c79 100644
 +    p.noteLaunchContexts();
 +    const uint64_t now = nowNs();
 +    if (p.cuptiDetached.load(std::memory_order_acquire)) {
++      if (p.cycleDetached && !g_attachCycling.load(std::memory_order_acquire))
++        return;
 +      if (!p.cycleDetached || p.attachCycle.attachDue(now) ||
 +          p.attachRequested.load(std::memory_order_acquire))
 +        p.resubscribe();
@@ -672,7 +674,6 @@ index e8c69f3..5e85c79 100644
 +    if (cycleDetached) {
 +      const auto unseen = attachCycle.onAttached(nowNs(), cycleLaunches());
 +      kernel_activity::global().addUnseen(unseen.eager, unseen.graph);
-+      cycleDetached = false;
 +    }
 +    attachRequested.store(false, std::memory_order_release);
 +    auto r = haveSubscriber ? CUPTI_SUCCESS
@@ -681,6 +682,8 @@ index e8c69f3..5e85c79 100644
 +    if (r != CUPTI_SUCCESS) {
 +      subscriber = nullptr;
 +      g_attachCycling.store(false, std::memory_order_release);
++      if (!cycleDetached)
++        cuptiDetached.store(false, std::memory_order_release);
        PLOG_ERROR(r, kLogComponent,
 -                 "parcagpu inactive: cuptiSubscribe after reattaching CUPTI "
 +                 "parcagpu inactive: cuptiSubscribe after detaching CUPTI "
@@ -688,11 +691,12 @@ index e8c69f3..5e85c79 100644
                   cuptiResultName(r), r);
        return;
      }
++    cycleDetached = false;
 +    cuptiDetached.store(false, std::memory_order_release);
      try {
        enableCallbacks();
        if (kernelActivityEnabled) {
-@@ -1485,20 +1695,44 @@ private:
+@@ -1485,20 +1699,44 @@ private:
            PLOG_WARN(r, kLogComponent,
                      "cuptiActivityRegisterCallbacks failed: %s (%d)",
                      cuptiResultName(r), r);
@@ -741,7 +745,7 @@ index e8c69f3..5e85c79 100644
  
    // One record saying what parcagpu does in this process, so an agent log
    // shows it for every process it attaches to (replayed on attach).
-@@ -1507,16 +1741,25 @@ private:
+@@ -1507,16 +1745,25 @@ private:
      uint32_t cupti = 0;
      proton::cuda::driverGetVersion<false>(&driver);
      proton::cupti::getVersion<false>(&cupti);
@@ -770,7 +774,7 @@ index e8c69f3..5e85c79 100644
                !pcSamplingEnabled       ? "off"
                : pcSampling.envSampling ? "on (environment)"
                                         : "available to the agent (set up on "
-@@ -1578,12 +1821,18 @@ private:
+@@ -1578,12 +1825,18 @@ private:
    // False (retried) while a stream capture is in progress.
    static bool applyAgentConfig(const std::function<void()> &commit) {
      auto &p = CuptiProfiler::instance();
@@ -793,7 +797,7 @@ index e8c69f3..5e85c79 100644
      }
      bool done;
      {
-@@ -2061,6 +2310,12 @@ private:
+@@ -2061,6 +2314,12 @@ private:
            else
              launchCorrelationId = correlationId;
  
@@ -806,7 +810,7 @@ index e8c69f3..5e85c79 100644
            // A launch: turn kernel activity on or off if due, and note
            // whether it is on.
            if (!isBlocking) {
-@@ -2151,6 +2406,18 @@ private:
+@@ -2151,6 +2410,18 @@ private:
            return;
          }
  
