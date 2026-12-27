@@ -1,64 +1,44 @@
-From 15971190a574a1cc4739195b89ab636f36f0efa4 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Wed, 16 Dec 2026 10:05:22 +0000
+Date: Sun, 27 Dec 2026 16:25:11 +0000
 Subject: [PATCH] perf: detach CUPTI between short attached periods
 
-Once a process has subscribed to CUPTI, enabled launch callbacks and
-enabled kernel activity, CUPTI adds host time to every kernel launch, and
-most of that time stays after the callbacks and kernel activity are
-disabled again: only cuptiFinalize removes it. A launch-heavy inference
-model making about 3,600 launches per second per process lost about 12% of
-its throughput to it, and kernel activity windows don't help, as the cost
-of kernel activity stays from its first window on.
+CUPTI launch callbacks and kernel activity keep adding host time until
+cuptiFinalize. Attach CUPTI for a short period, detach it between
+samples, and scale kernel statistics from attached periods. Keep a
+resource-only subscription while detached when PC sampling is possible,
+so the module images it needs are still observed.
 
-So parcagpu now attaches CUPTI for PARCAGPU_ATTACH_MS (1 s), then detaches
-it for PARCAGPU_DETACH_MS (19 s), and so on, reusing the detach and
-resubscribe of the reattach before the first grant. The detach runs at a
-launch EXIT once the release thread finds the attached period over, and
-the release thread subscribes again at the end of the detached period.
-While attached, kernel activity is on for every launch. Launches made
-while detached are estimated from the launch rate of the last attached
-period, so that kernel_stats scale up to every launch. Correlation maps
-are cleared at each attach, as correlation IDs start again from 1.
-Contexts first seen at a launch get the device_info and agent device slot
-that CONTEXT_CREATED would have given them. CUPTI stays attached once PC
-sampling is armed or asked for, while blocking calls are reported or the
-agent asks for every kernel, and without agent control;
-PARCAGPU_DETACH_MS=0 keeps it attached. A configuration that needs none of
-these is acknowledged while detached.
-
-test_attach_cycle checks the detach and attach timing and that kernel_stats
-scale up to every launch on a fake clock. test-attach-cycle.sh drives
-test_cupti_prof against mock CUPTI with a short cycle and checks that
-CUPTI is unsubscribed, finalized and subscribed again, over and over, and
-that PARCAGPU_DETACH_MS=0 keeps it attached.
-
-TestMetadataRefresh keeps CUPTI attached, as the metadata refresh runs in
-launch callbacks.
+Upstream: https://github.com/parca-dev/parcagpu/pull/93
+Upstream-head: 32310afb4bcec912ff52cddb7c9130ed33a19eb3
 ---
- CMakeLists.txt                 |  18 +++
- README.md                      |   2 +
- src/attach_cycle.h             |  92 ++++++++++++++
- src/correlation_filter.cpp     |  11 ++
+ CMakeLists.txt                 |  18 ++
+ README.md                      |   8 +-
+ src/attach_cycle.h             |  92 ++++++++
+ src/correlation_filter.cpp     |  11 +
  src/correlation_filter.h       |   5 +
- src/cupti.cpp                  | 213 +++++++++++++++++++++++++++++++--
- src/env_config.cpp             |  16 +++
- src/graph_launches.cpp         |   7 ++
+ src/cupti.cpp                  | 389 +++++++++++++++++++++++++++------
+ src/env_config.cpp             |  23 ++
+ src/graph_launches.cpp         |   7 +
  src/graph_launches.h           |   5 +
- src/kernel_activity.h          |   8 ++
+ src/kernel_activity.h          |   8 +
+ src/pc_sampling.cpp            |  14 ++
+ src/pc_sampling.h              |   2 +
  test/agentctl/agentctl_test.go |   5 +-
- test/test-attach-cycle.sh      |  68 +++++++++++
- test/test_attach_cycle.cpp     | 117 ++++++++++++++++++
- 13 files changed, 555 insertions(+), 12 deletions(-)
+ test/mock_cupti.c              |  28 +++
+ test/test-attach-cycle.sh      | 115 ++++++++++
+ test/test_attach_cycle.cpp     | 112 ++++++++++
+ test/test_cupti_prof.c         |  18 ++
+ 17 files changed, 796 insertions(+), 64 deletions(-)
  create mode 100644 src/attach_cycle.h
  create mode 100755 test/test-attach-cycle.sh
  create mode 100644 test/test_attach_cycle.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 8cf7c8b..2a285a6 100644
+index 8cf7c8b..957f08c 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -493,6 +493,20 @@ if(BUILD_TESTS)
+@@ -384,6 +384,20 @@ if(BUILD_TESTS)
          RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
      )
  
@@ -76,43 +56,67 @@ index 8cf7c8b..2a285a6 100644
 +        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 +    )
 +
-     # ---- CTest registration ------------------------------------------------
-     #
-     # Labels select what runs where:
-@@ -558,6 +572,8 @@ if(BUILD_TESTS)
-         COMMAND setarch -R ${PARCAGPU_TEST_BIN}/test_kernel_activity)
-     parcagpu_test(graph-launches LABELS unit
-         COMMAND ${PARCAGPU_TEST_BIN}/test_graph_launches)
+     add_executable(test_callback_name
+         test/test_callback_name.cpp
+         ${PROTON_SOURCES}
+@@ -545,6 +559,8 @@ if(BUILD_TESTS)
+         COMMAND ${PARCAGPU_TEST_BIN}/test_correlation_filter_expiry)
+     parcagpu_test(graph-map-expiry LABELS unit
+         COMMAND ${PARCAGPU_TEST_BIN}/test_graph_map_expiry)
 +    parcagpu_test(attach-cycle LABELS unit
 +        COMMAND ${PARCAGPU_TEST_BIN}/test_attach_cycle)
- 
-     # mock
-     parcagpu_test(cupti-prof LABELS mock
-@@ -581,6 +597,8 @@ if(BUILD_TESTS)
-     parcagpu_test(exit-pc-sampling-busy LABELS mock TIMEOUT 30
-         COMMAND ${PARCAGPU_TEST_BIN}/test_exit_pc_sampling ${PARCAGPU_TEST_LIB}
+     parcagpu_test(log-stderr LABELS unit
+         COMMAND ${PARCAGPU_TEST_BIN}/test_log_stderr)
+     parcagpu_test(nvtx LABELS unit
+@@ -583,6 +599,8 @@ if(BUILD_TESTS)
              --busy)
-+    parcagpu_test(attach-cycle-mock LABELS mock TIMEOUT 60
-+        COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-attach-cycle.sh)
      parcagpu_test(versioned-cupti LABELS mock TIMEOUT 60
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-versioned-cupti.sh)
++    parcagpu_test(attach-cycle-mock LABELS mock TIMEOUT 60
++        COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-attach-cycle.sh)
      find_program(GO_EXECUTABLE go)
+     if(GO_EXECUTABLE)
+         add_test(NAME agent-ctl COMMAND ${GO_EXECUTABLE} test -count=1 ./...
 diff --git a/README.md b/README.md
-index 359aa20..b5cf3de 100644
+index 359aa20..c6bcdeb 100644
 --- a/README.md
 +++ b/README.md
-@@ -96,6 +96,8 @@ variable or an invalid value is logged as a warning (see [Logging](#logging)).
- | `PARCAGPU_GRAPH_RATE_LIMIT` | 20 / GPUs | The same for graph launches (`cuGraphLaunch`, `cudaGraphLaunch`), from a separate bucket, so graph replays can't flood the probes and eager bursts can't starve graphs. |
+@@ -97,10 +97,13 @@ variable or an invalid value is logged as a warning (see [Logging](#logging)).
  | `PARCAGPU_KERNEL_ACTIVITY_WINDOW_MS` | 10 | CUPTI kernel activity, which times kernels for `kernel_executed`, `activity_batch` and `kernel_stats`, adds about 3 µs of host time to every kernel launch. So it is on only in windows this long, a gap apart, and the rate limits above sample launches in the windows. A window lasts until it has seen 64 launches, so a process that launches rarely keeps it on. CUPTI collects a graph's kernel times only at its next launch with kernel activity on, and launches with it off move their end, so a graph launch whose graph is next launched between windows is dropped, and the next launch of a graph whose last recorded launch is sampled opens a window. `kernel_stats` then cover the windows, scaled up (`KERNEL_STATS_FLAG_SAMPLED`), kernel and graph launches apart. Kernel activity is off while no consumer is attached to `cuda_correlation`, and while PC sampling is enabled. |
  | `PARCAGPU_KERNEL_ACTIVITY_GAP_MS` | 90 | The gap between kernel activity windows. 0 keeps kernel activity on for every launch, with exact `kernel_stats`. |
-+| `PARCAGPU_ATTACH_MS` | 1000 | Once a process has subscribed to CUPTI, enabled launch callbacks and enabled kernel activity, CUPTI adds host time to every kernel launch, and most of it stays after they are disabled: only `cuptiFinalize` removes it. A process making a few thousand launches per second per thread can lose 10-20% of its throughput to it. So parcagpu attaches CUPTI for this long, then detaches it with `cuptiFinalize` for `PARCAGPU_DETACH_MS`, and so on. While attached, kernel activity is on for every launch. Launches made while detached cost nothing and are not seen: probes, `kernel_executed` and CPU stacks cover the attached periods, and `kernel_stats` scale up to every launch from the launch rate of the last attached period (`KERNEL_STATS_FLAG_SAMPLED`). CUPTI stays attached once PC sampling is armed or asked for by the agent, while blocking calls are reported, and while the agent asks for every kernel (`PARCAGPU_FEATURE_ALL_KERNELS`) or without agent control. Correlation IDs start again from 1 at each attach. |
-+| `PARCAGPU_DETACH_MS` | 19000 | How long CUPTI stays detached between attached periods. 0 keeps it attached, with kernel activity in windows. |
  | `PARCAGPU_PC_SAMPLING_RATE` | unset | Set to enable PC sampling: target samples per second, reached by adjusting each window's dice-roll probability. 0 enables it at a fixed probability. Needs access to the GPU performance counters: CAP_SYS_ADMIN, or the driver loaded with `NVreg_RestrictProfilingToAdminUsers=0`; without it parcagpu keeps PC sampling off. |
++| `PARCAGPU_PC_SAMPLING` | unset | `0` turns PC sampling off whatever the agent or `PARCAGPU_PC_SAMPLING_RATE` asks: the process doesn't load `libnvperf_host`, tells the agent it can't be PC sampled, and under the attach cycle keeps no CUPTI subscription while detached. Set it for processes that will never be PC sampled; see `PARCAGPU_ATTACH_MS`. |
  | `PARCAGPU_SAMPLING_FACTOR` | 20 | PC sampling period, 2^factor cycles per SM, 5-31. Applied instead of CUPTI's per-GPU default (10 on a GB10). |
  | `PARCAGPU_PC_HW_BUFFER_MB` | unset | CUPTI's PC sampling hardware buffer in MB, up to 4096. Unset, 0 or out of range: CUPTI's 512 MB. On a GB10, forcing any size has made PC sampling return no data. |
+ | `PARCAGPU_METADATA_REFRESH_MS` | 30000 | How often cubins, the stall reason map and `gpu_config` are re-emitted. A consumer that attaches while another is attached gets them only then: the USDT semaphore stays at 1. |
+ | `PARCAGPU_BLOCKING_THRESHOLD_US` | 10 | Threshold T for `cuda_blocking_call`. Calls blocked at least T are reported with weight = duration, shorter ones with probability duration/T and weight T, so summed weights estimate total blocked time without bias. 0 reports every call. |
++| `PARCAGPU_ATTACH_MS` | 1000 | Once a process has subscribed to CUPTI with launch callbacks or kernel activity on, CUPTI adds host time to every kernel launch, and most of it stays after they are disabled or the process unsubscribes: only `cuptiFinalize` removes it. A process making a few thousand launches per second can lose 10-20% of its throughput to it. So under agent control parcagpu attaches CUPTI for this long, then detaches it with `cuptiFinalize` for `PARCAGPU_DETACH_MS`, and so on. Launches made while detached cost nothing and are not seen: probes, `kernel_executed` and `cuda_correlation` cover the attached periods, and `kernel_stats` scale up to every launch from the launch rate of the last attached period (`KERNEL_STATS_FLAG_SAMPLED`). CUPTI stays attached once the agent grants PC sampling or the environment asks for it, while the agent sets `PARCAGPU_FEATURE_BLOCKING_CALLS` or `PARCAGPU_FEATURE_ALL_KERNELS`, and without agent control. Correlation IDs start again from 1 at each attach. While detached, a process that can be PC sampled keeps a CUPTI subscription to resource callbacks alone: CUPTI tells only the subscriber of the moment about a module load, and PC sampling needs the cubin of every module. That subscription costs about 1% of a launch-bound process's throughput; `PARCAGPU_PC_SAMPLING=0` drops it, along with PC sampling. |
++| `PARCAGPU_DETACH_MS` | 19000 | How long CUPTI stays detached between attached periods. 0 keeps it attached. |
+ | `PARCAGPU_LOG_LEVEL` | `info` | Lowest level on the `log` probe: `debug`, `info`, `warn` or `error`. |
+ | `PARCAGPU_DISABLE` | unset | Set to `1` to keep parcagpu off in this process, leaving CUPTI to another tool such as `torch.profiler` (see [Bundled CUPTI](#bundled-cupti)). Read once, in `cuInit`. `0` or empty leaves parcagpu on. |
+ | `PARCAGPU_DEBUG` | unset | Every log record, `trace` included, on stderr. Without it only errors go to stderr. |
+@@ -125,7 +128,8 @@ checks first. A 0 leaves the setting to the environment.
+ | PC hardware buffer, 1-4096 MB | `PARCAGPU_PC_HW_BUFFER_MB` | Taken at a context's next PC sampling setup: a granted device's next launch outside a window, otherwise when granted. Reported. |
+ | Metadata refresh | `PARCAGPU_METADATA_REFRESH_MS` | From the next launch; lowering it refreshes at once. |
+ | Blocking threshold, 1 µs-1 s | `PARCAGPU_BLOCKING_THRESHOLD_US` | From the next blocking call. The environment's 0 (every call) has no equivalent. |
+-| Features `kernel_stats`, `blocking_calls` and `all_kernels` | `PARCAGPU_KERNEL_ACTIVITY_GAP_MS=0` for `all_kernels` (`kernel_stats` is on without an agent, `blocking_calls` off) | Each is off unless the agent sets its bit (`PARCAGPU_FEATURE_*`). `all_kernels` keeps kernel activity on for every launch instead of in windows. Reported. |
++| Features `kernel_stats` and `blocking_calls` | none (`kernel_stats` is on without an agent, `blocking_calls` off) | Each is off unless the agent sets its bit (`PARCAGPU_FEATURE_*`). Reported. |
++| Feature `all_kernels` | `PARCAGPU_DETACH_MS=0` | CUPTI stays attached while the agent sets `PARCAGPU_FEATURE_ALL_KERNELS`, with activity on for every kernel, at the full CUPTI cost; unset, it is attached only part of the time (`PARCAGPU_ATTACH_MS`). Attaches again within ~100 ms. Reported. |
+ 
+ parcagpu acknowledges a configuration once it takes effect, so an ack with a
+ device off means its GPU is free. A small thread does this within ~100 ms even
+@@ -146,7 +150,7 @@ Timestamps are `CLOCK_MONOTONIC` ns.
+ | `cuda_correlation` | correlationId, cbid, name | A launch (kernel or graph), from the launching thread so the CPU stack is the caller's. Rate limited. |
+ | `kernel_executed` | start, end, correlationId, deviceId, streamId, graphId, graphNodeId, name | Timing of a kernel whose launch passed the rate limit, in a kernel activity window. |
+ | `activity_batch` | ptrs, count | The same kernels as raw CUPTI activity records. |
+-| `kernel_stats` | header, entries, count | Kernel counts and summed durations per device, stream and kernel name, counted before rate limiting: exact with kernel activity on for every launch, else scaled up from its windows and flagged `KERNEL_STATS_FLAG_SAMPLED`. Deltas, at most once a second and at exit; more than 256 entries split across firings. Under the agent, only with `PARCAGPU_FEATURE_KERNEL_STATS`. Layouts: `src/kernel_stats.h`, `ebpf/cupti_bpf.h`. |
++| `kernel_stats` | header, entries, count | Kernel counts and summed durations per device, stream and kernel name, counted before rate limiting: exact with kernel activity on for every launch, else scaled up from activity windows or the attach cycle and flagged `KERNEL_STATS_FLAG_SAMPLED`. Deltas, at most once a second and at exit; more than 256 entries split across firings. Under the agent, only with `PARCAGPU_FEATURE_KERNEL_STATS`. Layouts: `src/kernel_stats.h`, `ebpf/cupti_bpf.h`. |
+ | `cuda_blocking_call` | startNs, endNs, cbid, deviceId, weightNs | A CUDA call that blocked the host thread: GPU waits (synchronize, sync memcpy, free, stream and event queries), device and pinned allocation, VMM map and unmap, module loading, graph instantiate, update and upload. Async enqueues are excluded. Fired inside the call. `deviceId` is `UINT32_MAX` if unknown; `weightNs` is the time the sample stands for (see `PARCAGPU_BLOCKING_THRESHOLD_US`). Agent only: on while the agent sets `PARCAGPU_FEATURE_BLOCKING_CALLS`. |
+ | `pc_sample_batch` | records, count, deviceId | PC sampling records. |
+ | `stall_reason_map` | names, count | Stall reason names. Metadata. |
 diff --git a/src/attach_cycle.h b/src/attach_cycle.h
 new file mode 100644
-index 0000000..a416c02
+index 0000000..6804be3
 --- /dev/null
 +++ b/src/attach_cycle.h
 @@ -0,0 +1,92 @@
@@ -140,11 +144,11 @@ index 0000000..a416c02
 +//
 +// Launches are counted only while attached. At each attach, those made while
 +// detached are estimated from the launch rate of the last attached period,
-+// so that kernel_stats scale up to every launch (kernel_activity::Switch).
++// so that kernel_stats scale up to every launch (kernel_activity.h).
 +//
 +// Not thread-safe: the release thread owns it, apart from onDetached, which
 +// the launching thread that detaches calls while the release thread waits
-+// for it (detached() stays false until then).
++// for it (cuptiDetached in cupti.cpp stays false until then).
 +class AttachCycle {
 +public:
 +  // Launch counts, kernel launches and graph launches apart.
@@ -184,8 +188,8 @@ index 0000000..a416c02
 +  bool attachDue(uint64_t now) const { return now - detachedAt_ >= detachNs_; }
 +
 +  // Attached again at now, with these launch counts. Returns the launches
-+  // estimated to have been made while detached, which the caller adds to the
-+  // counts (kernel_activity::Switch::addUnseen).
++  // estimated to have been made while detached
++  // (kernel_activity::Switch::addUnseen).
 +  Launches onAttached(uint64_t now, Launches launches) {
 +    const double secs = double(now - detachedAt_) / 1e9;
 +    const Launches unseen{uint64_t(eagerPerSec_ * secs + 0.5),
@@ -209,11 +213,11 @@ index 0000000..a416c02
 +
 +#endif // PARCAGPU_ATTACH_CYCLE_H_
 diff --git a/src/correlation_filter.cpp b/src/correlation_filter.cpp
-index f780a4f..e791485 100644
+index f780a4f..8249858 100644
 --- a/src/correlation_filter.cpp
 +++ b/src/correlation_filter.cpp
-@@ -41,6 +41,12 @@ bool CorrelationFilter::check_and_remove(uint32_t correlation_id) {
-   return !previous_.empty() && previous_.erase(correlation_id);
+@@ -112,4 +112,15 @@ size_t GraphCorrelationMap::size() const {
+   return map_.size();
  }
  
 +void CorrelationFilter::clear() {
@@ -222,46 +226,37 @@ index f780a4f..e791485 100644
 +  previous_.clear();
 +}
 +
- size_t CorrelationFilter::size() const {
-   std::lock_guard<std::mutex> lock(mutex_);
-   return current_.size() + previous_.size();
-@@ -107,6 +113,11 @@ void GraphCorrelationMap::cycle_end() {
-   }
- }
- 
 +void GraphCorrelationMap::clear() {
 +  std::lock_guard<std::mutex> lock(mutex_);
 +  map_.clear();
 +}
 +
- size_t GraphCorrelationMap::size() const {
-   std::lock_guard<std::mutex> lock(mutex_);
-   return map_.size();
+ } // namespace parcagpu
 diff --git a/src/correlation_filter.h b/src/correlation_filter.h
-index 995764b..7923868 100644
+index 995764b..418f899 100644
 --- a/src/correlation_filter.h
 +++ b/src/correlation_filter.h
-@@ -28,6 +28,9 @@ public:
- 
+@@ -29,6 +29,9 @@ public:
    void insert(uint32_t correlation_id);
    bool check_and_remove(uint32_t correlation_id);
-+  // Forgets every entry: correlation IDs start again from 1 after CUPTI
-+  // detaches and attaches again.
-+  void clear();
    size_t size() const;
++  // Forgets every entry: correlation IDs start again from 1 after CUPTI
++  // detaches and attaches again (attach_cycle.h).
++  void clear();
  
  private:
-@@ -69,6 +72,8 @@ public:
-   void cycle_start(uint32_t cycle);
+   using Set = std::unordered_set<uint32_t>;
+@@ -70,6 +73,8 @@ public:
    bool check_and_mark_seen(uint32_t correlation_id, uint32_t cycle);
    void cycle_end();
+   size_t size() const;
 +  // Forgets every entry (CorrelationFilter::clear).
 +  void clear();
-   size_t size() const;
  
  private:
+   std::unordered_map<uint32_t, GraphCorrelationEntry> map_;
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index e8c69f3..14196e6 100644
+index e8c69f3..5e85c79 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -9,10 +9,12 @@
@@ -285,27 +280,22 @@ index e8c69f3..14196e6 100644
  #include "callback_name.h"
  #include "coarse_clock.h"
  #include "correlation_filter.h"
-@@ -149,6 +152,19 @@ static constexpr uint64_t kDefaultKernelActivityGapMs = 90;
- static uint64_t g_kernelActivityWindowMs = kDefaultKernelActivityWindowMs;
- static uint64_t g_kernelActivityGapMs = kDefaultKernelActivityGapMs;
+@@ -169,10 +172,23 @@ static bool setKernelActivity(bool on) {
+ }
  
+ // The switch's inputs on this call.
 +// The attach cycle (attach_cycle.h): CUPTI attached for PARCAGPU_ATTACH_MS,
-+// then detached for PARCAGPU_DETACH_MS. PARCAGPU_DETACH_MS=0 keeps it
-+// attached. While it cycles, kernel activity is on for every launch made
-+// while attached: once enabled, its cost stays until the detach anyway.
++// then detached (cuptiFinalize) for PARCAGPU_DETACH_MS, and so on.
++// PARCAGPU_DETACH_MS=0 keeps it attached.
 +static constexpr uint64_t kDefaultAttachMs = 1000;
 +static constexpr uint64_t kDefaultDetachMs = 19000;
 +static uint64_t g_attachMs = kDefaultAttachMs;
 +static uint64_t g_detachMs = kDefaultDetachMs;
 +static std::atomic<bool> g_attachCycling{false};
 +// The context of this thread's last launch, while the attach cycle runs:
-+// contexts created while detached are noted at their first launch.
++// contexts created while CUPTI is detached are noted at their first launch.
 +thread_local CUcontext t_lastLaunchContext = nullptr;
 +
- // cuptiActivityEnable/Disable, resolved at initialization: the switch calls
- // them from launch callbacks, where a lazy dlsym (Proton's dispatch) is not
- // safe.
-@@ -172,7 +188,8 @@ static bool setKernelActivity(bool on) {
  static inline kernel_activity::Switch::Inputs kernelActivityInputs() {
    return {PARCAGPU_CUDA_CORRELATION_ENABLED() != 0,
            parcagpu::agentCtlFeature(PARCAGPU_FEATURE_ALL_KERNELS,
@@ -315,10 +305,18 @@ index e8c69f3..14196e6 100644
  }
  
  // Configured probe rates (tokens/sec), read from env once in init_debug; the
-@@ -810,6 +827,16 @@ void init_debug() {
-       if (ms >= 0)
+@@ -286,7 +302,6 @@ thread_local int t_callbacksInFlight = 0;
+ static std::atomic<bool> g_shuttingDown{false};
+ // How long cleanup() waits for those callbacks to return.
+ static constexpr uint64_t kCleanupWaitNs = 5'000'000'000ULL;
+-
+ // How long a BeginCapture waits for a state change (a window opening's
+ // synchronize waits for the GPU); then it goes ahead.
+ static constexpr uint64_t kCaptureWaitNs = 1'000'000'000ULL;
+@@ -811,6 +826,17 @@ void init_debug() {
          g_kernelActivityGapMs = (uint64_t)ms;
      }
+ 
 +    if (const char *env = getenv("PARCAGPU_ATTACH_MS")) {
 +      long ms = atol(env);
 +      if (ms > 0)
@@ -329,112 +327,172 @@ index e8c69f3..14196e6 100644
 +      if (ms >= 0)
 +        g_detachMs = (uint64_t)ms;
 +    }
- 
++
      const char *targetRateEnv = getenv("PARCAGPU_PC_SAMPLING_RATE");
      if (targetRateEnv) {
-@@ -1166,6 +1193,10 @@ public:
+       double r = atof(targetRateEnv);
+@@ -1166,6 +1192,11 @@ public:
      if (kernelActivityEnabled)
        setFlushPeriod();
  
 +    // The release thread attaches CUPTI again, so the attach cycle needs
-+    // it; PC sampling set up by the environment needs CUPTI attached.
-+    if (parcagpu::agentCtlReady() && !pcArmed.load(std::memory_order_acquire))
++    // agent control; PC sampling the environment asks for needs CUPTI
++    // attached.
++    if (parcagpu::agentCtlReady() && !pcSampling.envSampling)
 +      startAttachCycle();
      parcagpu::agentCtlStart(applyAgentConfig, releaseTick);
  
      logStartup();
-@@ -1312,17 +1343,20 @@ public:
+@@ -1216,6 +1247,21 @@ public:
+                                            CUPTI_CB_DOMAIN_RESOURCE,
+                                            CUPTI_CBID_RESOURCE_CONTEXT_CREATED);
+     }
++    if (!pcArmed.load(std::memory_order_acquire)) {
++      // Stream captures, which the attach cycle never detaches during (with
++      // PC sampling, the driver domain as a whole covers them). A capture
++      // begun while detached goes unseen; captures are short next to the
++      // attached period, at the end of which the detach comes.
++      for (CUpti_CallbackId cbid :
++           {CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture,
++            CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture_ptsz,
++            CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture_v2,
++            CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture_v2_ptsz,
++            CUPTI_DRIVER_TRACE_CBID_cuStreamEndCapture,
++            CUPTI_DRIVER_TRACE_CBID_cuStreamEndCapture_ptsz})
++        proton::cupti::enableCallback<false>(1, subscriber,
++                                             CUPTI_CB_DOMAIN_DRIVER_API, cbid);
++    }
+   }
  
+   void cleanup() {
+@@ -1231,6 +1277,9 @@ public:
+     PLOG_DEBUG(kLogComponent, "Cleanup started");
+ 
+     parcagpu::agentCtlShutdown();
++    // Detached by the attach cycle, there is nothing to disable or flush,
++    // and a CUPTI call would attach CUPTI again.
++    const bool detached = cuptiDetached.load(std::memory_order_acquire);
+ 
+     // Open no more PC sampling windows, as during a stream capture, let the
+     // open ones close, then disable PC sampling. While a window is open,
+@@ -1272,7 +1321,7 @@ public:
+     // context may already be dead, so we don't drain here.
+ 
+     // Disable all callbacks
+-    if (subscriber) {
++    if (subscriber && !detached) {
+       proton::setLaunchCallbacks(subscriber, /*enable=*/false);
+       if (pcArmed.load(std::memory_order_acquire))
+         proton::cupti::enableDomain<false>(0, subscriber,
+@@ -1313,22 +1362,31 @@ public:
      // Cleanup runs from atexit and may also reach us via a libcupti callback
      // whose caller wasn't built with C++ EH; throwing from here aborts the
--    // process. Use <false> + log on the cleanup-path calls.
+     // process. Use <false> + log on the cleanup-path calls.
 -    if (auto r = proton::cupti::activityFlushAll<false>(
 -            CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
 -        r != CUPTI_SUCCESS) {
-+    // process. Use <false> + log on the cleanup-path calls. Detached, there
-+    // is nothing to flush, and a CUPTI call would attach CUPTI again.
-+    const bool detached = cuptiDetached.load(std::memory_order_acquire);
-+    if (detached) {
-+    } else if (auto r = proton::cupti::activityFlushAll<false>(
-+                   CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
-+               r != CUPTI_SUCCESS) {
-       PLOG_DEBUG(kLogComponent, "activityFlushAll failed: %d", r);
+-      PLOG_DEBUG(kLogComponent, "activityFlushAll failed: %d", r);
++    if (!detached) {
++      if (auto r = proton::cupti::activityFlushAll<false>(
++              CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
++          r != CUPTI_SUCCESS)
++        PLOG_DEBUG(kLogComponent, "activityFlushAll failed: %d", r);
      }
      // The forced flush ran completeBuffer for the last records; report them.
      kernel_stats::maybeEmit(/*force=*/true);
  
      kernel_activity::global().shutdown();
 -    if (g_activityDisable) {
-+    if (g_activityDisable && !detached) {
++    if (!detached && g_activityDisable) {
        if (auto r = g_activityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
            r != CUPTI_SUCCESS) {
          PLOG_DEBUG(kLogComponent, "activityDisable failed: %d", r);
-@@ -1375,6 +1409,8 @@ private:
+       }
+     }
+ 
++    // Detached, only the resource-only subscription of the detached period
++    // can exist (subscribeResources).
++    if (subscriber && detached) {
++      proton::setResourceCallbacks(subscriber, /*enable=*/false);
++      proton::cupti::enableCallback<false>(
++          0, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
++          CUPTI_DRIVER_TRACE_CBID_cuModuleLoad);
++    }
+     if (subscriber) {
+       if (auto r = proton::cupti::unsubscribe<false>(subscriber);
+           r != CUPTI_SUCCESS) {
+@@ -1375,6 +1433,7 @@ private:
      parcagpu::gate::setOverdueHandler(closeOverdueWindow);
      parcagpu::gate::enable();
      pcArmed.store(true, std::memory_order_release);
-+    // PC sampling keeps CUPTI attached, and kernel activity in windows.
 +    g_attachCycling.store(false, std::memory_order_release);
      if (subscriber)
        proton::cupti::enableDomain<true>(1, subscriber,
                                          CUPTI_CB_DOMAIN_DRIVER_API);
-@@ -1389,9 +1425,17 @@ private:
-   static void releaseTick() {
-     auto &p = instance();
-     if (p.cuptiDetached.load(std::memory_order_acquire)) {
-+      // Detached by the attach cycle: attach again once the detached period
-+      // is over, or at once for PC sampling, blocking calls or every kernel.
-+      if (p.cycleDetached && !p.attachCycle.attachDue(nowNs()) &&
-+          !p.attachRequested.load(std::memory_order_acquire))
-+        return;
-       p.resubscribe();
-       return;
-     }
-+    p.noteLaunchContexts();
-+    if (p.mayCycle() && p.attachCycle.detachDue(nowNs()))
-+      p.cycleDetachDue.store(true, std::memory_order_release);
-     if (!p.pcArmed.load(std::memory_order_acquire)) {
-       if (!p.pcArmRequested.load(std::memory_order_acquire))
-         return;
-@@ -1465,6 +1509,17 @@ private:
-         nowNs() - detachedAtNs < kReattachSettleNs)
-       return;
-     parcagpu::gate::reset();
-+    // Correlation IDs start again from 1, and the records of the launches
-+    // still pending at the detach never arrive.
-+    g_correlationFilter.clear();
-+    g_graphCorrelationMap.clear();
-+    g_graphLaunches.clear();
-+    if (cycleDetached) {
-+      const auto unseen = attachCycle.onAttached(nowNs(), cycleLaunches());
-+      kernel_activity::global().addUnseen(unseen.eager, unseen.graph);
-+      cycleDetached = false;
-+    }
-+    attachRequested.store(false, std::memory_order_release);
-     auto r =
-         proton::cupti::subscribe<false>(&subscriber, callbackHandler, nullptr);
-     cuptiDetached.store(false, std::memory_order_release);
-@@ -1485,8 +1540,10 @@ private:
-           PLOG_WARN(r, kLogComponent,
-                     "cuptiActivityRegisterCallbacks failed: %s (%d)",
-                     cuptiResultName(r), r);
--        // Off while PC sampling is enabled on a context (#56).
--        if (!pcSampling.kernelActivityHeld())
-+        // Off while PC sampling is enabled on a context (#56), and while
-+        // the switch has it off (no consumer, or between windows).
-+        if (!pcSampling.kernelActivityHeld() &&
-+            (kernel_activity::global().epoch() & 1))
-           proton::cupti::activityEnable<false>(
-               CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
-         setFlushPeriod();
-@@ -1500,6 +1557,104 @@ private:
+@@ -1383,41 +1442,10 @@ private:
+               pcSampling.envSampling ? "" : ": the agent granted a device");
    }
-   bool kernelActivityEnabled = false; // CONCURRENT_KERNEL activity
  
+-  // The release thread's tick: arms PC sampling once the agent asked for
+-  // it, and lets it change state a grace period later. Before the first
+-  // callback (environment), arming and readiness are immediate.
+-  static void releaseTick() {
+-    auto &p = instance();
+-    if (p.cuptiDetached.load(std::memory_order_acquire)) {
+-      p.resubscribe();
+-      return;
+-    }
+-    if (!p.pcArmed.load(std::memory_order_acquire)) {
+-      if (!p.pcArmRequested.load(std::memory_order_acquire))
+-        return;
+-      try {
+-        p.armPCSampling();
+-      } catch (const std::exception &e) {
+-        PLOG_WARN(0, kLogComponent, "arming PC sampling failed: %s", e.what());
+-        p.pcArmRequested.store(false, std::memory_order_release);
+-        return;
+-      }
+-    }
+-    if (!p.pcReady.load(std::memory_order_relaxed) &&
+-        nowNs() - p.pcArmedAtNs >= kArmGraceNs)
+-      p.pcReady.store(true, std::memory_order_release);
+-  }
+-
+   bool pcSamplingReady() const {
+     return pcReady.load(std::memory_order_acquire);
+   }
+ 
+-  // CUPTI detached by reattachCupti, not subscribed again yet (resubscribe).
+-  std::atomic<bool> cuptiDetached{false};
+-  uint64_t detachedAtNs = 0;
+-  // Callbacks that began before the detach have returned well before this.
+-  static constexpr uint64_t kReattachSettleNs = 100'000'000ULL;
+-
+   // PCSampling::reattachCupti: on the launching thread, inside its launch
+   // callback, with the gate closed. Detaches CUPTI (cuptiFinalize), so that
+   // the PC sampling set up next learns every loaded module (pc_sampling.h).
+@@ -1455,27 +1483,209 @@ private:
+     return true;
+   }
+ 
+-  // On the release thread, once no callback from before the detach is still
+-  // running: subscribes again and restores what the detach dropped. The
+-  // gate's counts are reset, as calls whose EXIT callback went missing stay
+-  // counted, and PC sampling may change state only a grace period later, as
+-  // after arming.
+-  void resubscribe() {
+-    if (g_callbacksInFlight.load(std::memory_order_acquire) != 0 ||
+-        nowNs() - detachedAtNs < kReattachSettleNs)
++  bool kernelActivityEnabled = false; // CONCURRENT_KERNEL activity
++
++  // The attach cycle (attach_cycle.h). Detached, CUPTI is unsubscribed and
++  // finalized; the release thread subscribes it again (resubscribe).
 +  AttachCycle attachCycle;
-+  // Detached by the attach cycle (else by reattachCupti, for PC sampling).
-+  // Set by the launching thread that detaches, before cuptiDetached.
 +  bool cycleDetached = false;
++  std::atomic<bool> cuptiDetached{false};
++  uint64_t detachedAtNs = 0;
++  // Callbacks that began before the detach have returned well before this.
++  static constexpr uint64_t kReattachSettleNs = 100'000'000ULL;
 +  // The attached period is over: the next launch EXIT detaches.
 +  std::atomic<bool> cycleDetachDue{false};
 +  // Attach again now, before the detached period is over.
@@ -456,29 +514,74 @@ index e8c69f3..14196e6 100644
 +    g_attachCycling.store(attachCycle.enabled(), std::memory_order_release);
 +  }
 +
-+  // Whether the attach cycle may detach CUPTI now. Not once PC sampling is
-+  // armed or asked for, nor while blocking calls are reported or the agent
-+  // asks for every kernel: those need every call.
-+  bool mayCycle() const {
-+    return g_attachCycling.load(std::memory_order_acquire) &&
-+           !pcArmRequested.load(std::memory_order_acquire) &&
-+           !pcArmed.load(std::memory_order_acquire) && !needsEveryCall();
-+  }
-+
++  // Blocking calls and the agent's PARCAGPU_FEATURE_ALL_KERNELS need every
++  // call, so CUPTI stays attached while either is on.
 +  bool needsEveryCall() const {
 +    return blockingCallsOn() ||
 +           parcagpu::agentCtlFeature(PARCAGPU_FEATURE_ALL_KERNELS, false);
 +  }
 +
++  // PC sampling may run: the environment asks for it, or the agent has
++  // granted a device. Then CUPTI stays attached for good: PC sampling set up
++  // on a context doesn't outlive a detach, and modules loaded while detached
++  // are unknown to it.
++  std::atomic<bool> pcGranted{false};
++  bool pcMayRun() {
++    if (!pcSamplingEnabled)
++      return false;
++    if (pcSampling.envSampling || pcGranted.load(std::memory_order_acquire))
++      return true;
++    const AgentConfig cfg = agentCtlConfig();
++    if (!cfg.active || cfg.devices == 0)
++      return false;
++    pcGranted.store(true, std::memory_order_release);
++    return true;
++  }
++
++  bool mayCycle() {
++    return g_attachCycling.load(std::memory_order_acquire) && !pcMayRun() &&
++           !needsEveryCall();
++  }
++
++  // On the release thread, every tick.
++  static void releaseTick() {
++    auto &p = instance();
++    p.noteLaunchContexts();
++    const uint64_t now = nowNs();
++    if (p.cuptiDetached.load(std::memory_order_acquire)) {
++      if (!p.cycleDetached || p.attachCycle.attachDue(now) ||
++          p.attachRequested.load(std::memory_order_acquire))
++        p.resubscribe();
++      else if (!p.subscriber && p.pcSamplingEnabled)
++        p.subscribeResources();
++      return;
++    }
++    if (p.mayCycle() && p.attachCycle.detachDue(now))
++      p.cycleDetachDue.store(true, std::memory_order_release);
++    if (!p.pcArmed.load(std::memory_order_acquire)) {
++      if (!p.pcArmRequested.load(std::memory_order_acquire))
++        return;
++      try {
++        p.armPCSampling();
++      } catch (const std::exception &e) {
++        PLOG_WARN(0, kLogComponent, "arming PC sampling failed: %s", e.what());
++        p.pcArmRequested.store(false, std::memory_order_release);
++        return;
++      }
++    }
++    if (!p.pcReady.load(std::memory_order_relaxed) &&
++        nowNs() - p.pcArmedAtNs >= kArmGraceNs)
++      p.pcReady.store(true, std::memory_order_release);
++  }
++
 +  // On the launching thread, at a launch EXIT, once the attached period is
-+  // over: detaches CUPTI (cuptiFinalize), which ends what CUPTI costs every
-+  // launch. The release thread attaches it again (resubscribe), at the end
-+  // of the detached period.
++  // over: detaches CUPTI. Only cuptiFinalize ends what CUPTI costs every
++  // launch; unsubscribing or disabling callbacks and activity leaves most
++  // of it. cuptiFinalize may be called from a callback.
 +  void cycleDetach() {
 +    if (cuptiDetached.load(std::memory_order_acquire) || !subscriber ||
 +        !mayCycle())
 +      return;
-+    // CUPTI frees the cubins at the detach.
 +    if (pcSamplingEnabled)
 +      pcSampling.keepCubinCopies();
 +    // Kernel records still in CUPTI's buffers; the detach drops them.
@@ -494,7 +597,10 @@ index e8c69f3..14196e6 100644
 +      return;
 +    }
 +    subscriber = nullptr;
++    // The subscription's callbacks go with it.
++    blockingCallbacksOn.store(false, std::memory_order_release);
 +    detachedAtNs = nowNs();
++    resourceSubscribeFailed = false;
 +    attachCycle.onDetached(detachedAtNs, cycleLaunches());
 +    cycleDetached = true;
 +    cuptiDetached.store(true, std::memory_order_release);
@@ -502,7 +608,111 @@ index e8c69f3..14196e6 100644
 +    if (r != CUPTI_SUCCESS)
 +      PLOG_WARN(r, kLogComponent, "cuptiFinalize failed: %s (%d)",
 +                cuptiResultName(r), r);
++    PLOG_DEBUG(kLogComponent, "CUPTI detached");
 +  }
++
++  // Subscribing while a callback from before the detach is still running
++  // crashes CUPTI when that callback returns.
++  bool settled() const {
++    return g_callbacksInFlight.load(std::memory_order_acquire) == 0 &&
++           nowNs() - detachedAtNs >= kReattachSettleNs;
++  }
++
++  // On the release thread, once settled after a detach, with PC sampling
++  // possible: subscribes to the resource callbacks alone for the detached
++  // period. CUPTI reports a module loaded while no subscriber exists to no
++  // later subscriber, so without this PC sampling would never see the cubins
++  // of modules loaded while detached. Resource callbacks fire only when a
++  // context or module comes or goes, and this subscription doesn't bring
++  // back what launch callbacks and kernel activity cost every launch.
++  bool resourceSubscribeFailed = false;
++  void subscribeResources() {
++    if (resourceSubscribeFailed || !settled())
+       return;
+-    parcagpu::gate::reset();
+     auto r =
+         proton::cupti::subscribe<false>(&subscriber, callbackHandler, nullptr);
+-    cuptiDetached.store(false, std::memory_order_release);
+     if (r != CUPTI_SUCCESS) {
+       subscriber = nullptr;
++      PLOG_WARN(r, kLogComponent,
++                "cuptiSubscribe for module loads while detached failed: %s "
++                "(%d)",
++                cuptiResultName(r), r);
++      // Don't retry every tick; the next attach subscribes in full.
++      resourceSubscribeFailed = true;
++      return;
++    }
++    try {
++      proton::setResourceCallbacks(subscriber, /*enable=*/true);
++      proton::cupti::enableCallback<true>(1, subscriber,
++                                          CUPTI_CB_DOMAIN_DRIVER_API,
++                                          CUPTI_DRIVER_TRACE_CBID_cuModuleLoad);
++    } catch (const std::exception &e) {
++      PLOG_WARN(0, kLogComponent, "enabling resource callbacks: %s", e.what());
++    }
++    PLOG_DEBUG(kLogComponent, "CUPTI subscribed to resource callbacks");
++  }
++
++  // On the release thread: subscribes again, or extends the resource-only
++  // subscription of the detached period, and restores what the detach
++  // dropped.
++  void resubscribe() {
++    const bool haveSubscriber = subscriber != nullptr;
++    if (!haveSubscriber && !settled())
++      return;
++    // Driver calls in flight at the detach never get their EXIT callback.
++    if (pcSamplingEnabled)
++      parcagpu::gate::reset();
++    // Correlation IDs start again from 1, and the records of the launches
++    // still pending at the detach never arrive.
++    g_correlationFilter.clear();
++    g_graphCorrelationMap.clear();
++    g_graphLaunches.clear();
++    if (cycleDetached) {
++      const auto unseen = attachCycle.onAttached(nowNs(), cycleLaunches());
++      kernel_activity::global().addUnseen(unseen.eager, unseen.graph);
++      cycleDetached = false;
++    }
++    attachRequested.store(false, std::memory_order_release);
++    auto r = haveSubscriber ? CUPTI_SUCCESS
++                            : proton::cupti::subscribe<false>(
++                                  &subscriber, callbackHandler, nullptr);
++    if (r != CUPTI_SUCCESS) {
++      subscriber = nullptr;
++      g_attachCycling.store(false, std::memory_order_release);
+       PLOG_ERROR(r, kLogComponent,
+-                 "parcagpu inactive: cuptiSubscribe after reattaching CUPTI "
++                 "parcagpu inactive: cuptiSubscribe after detaching CUPTI "
+                  "failed: %s (%d)",
+                  cuptiResultName(r), r);
+       return;
+     }
++    cuptiDetached.store(false, std::memory_order_release);
+     try {
+       enableCallbacks();
+       if (kernelActivityEnabled) {
+@@ -1485,20 +1695,44 @@ private:
+           PLOG_WARN(r, kLogComponent,
+                     "cuptiActivityRegisterCallbacks failed: %s (%d)",
+                     cuptiResultName(r), r);
+-        // Off while PC sampling is enabled on a context (#56).
+-        if (!pcSampling.kernelActivityHeld())
++        if (!pcSampling.kernelActivityHeld() &&
++            (kernel_activity::global().epoch() & 1))
+           proton::cupti::activityEnable<false>(
+               CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
+         setFlushPeriod();
+       }
+     } catch (const std::exception &e) {
+-      PLOG_ERROR(0, kLogComponent, "reattaching CUPTI: %s", e.what());
++      PLOG_ERROR(0, kLogComponent, "attaching CUPTI again: %s", e.what());
+     }
+     pcArmedAtNs = nowNs();
+     PLOG_DEBUG(kLogComponent, "CUPTI attached again after %lu ms",
+                (unsigned long)((pcArmedAtNs - detachedAtNs) / 1000000));
+   }
+-  bool kernelActivityEnabled = false; // CONCURRENT_KERNEL activity
 +
 +  // At a launch ENTER while the attach cycle runs: a context this thread
 +  // didn't launch on last. CONTEXT_CREATED isn't seen while detached, so the
@@ -528,25 +738,25 @@ index e8c69f3..14196e6 100644
 +      parcagpu::agentCtlAddContext(ctx);
 +    }
 +  }
-+
+ 
    // One record saying what parcagpu does in this process, so an agent log
    // shows it for every process it attaches to (replayed on attach).
-   void logStartup() {
-@@ -1507,16 +1662,25 @@ private:
+@@ -1507,16 +1741,25 @@ private:
      uint32_t cupti = 0;
      proton::cuda::driverGetVersion<false>(&driver);
      proton::cupti::getVersion<false>(&cupti);
-+    char attached[64] = "attached";
++    char attached[64] = "always";
 +    if (g_attachCycling.load(std::memory_order_acquire))
-+      snprintf(attached, sizeof(attached), "attached %lu ms every %lu ms",
++      snprintf(attached, sizeof(attached), "%lu ms every %lu ms",
 +               (unsigned long)g_attachMs,
 +               (unsigned long)(g_attachMs + g_detachMs));
      PLOG_INFO(kLogComponent,
                "parcagpu %s active: CUDA driver %d.%d.%d, CUPTI v%u (headers "
 -              "API %d), kernel activity %s%s, PC sampling %s, launch rate "
-+              "API %d), kernel activity %s%s, CUPTI %s, PC sampling %s, "
-+              "launch rate "
-               "limit %.1f/s, graph %.1f/s per thread, agent control %s",
+-              "limit %.1f/s, graph %.1f/s per thread, agent control %s",
++              "API %d), kernel activity %s%s, CUPTI attached %s, PC sampling "
++              "%s, launch rate limit %.1f/s, graph %.1f/s per thread, agent "
++              "control %s",
                parcagpu::buildVersion(), driver / 1000, (driver % 1000) / 10,
                driver % 10, cupti, CUPTI_API_VERSION,
                kernelActivityEnabled ? "on" : "off",
@@ -560,19 +770,22 @@ index e8c69f3..14196e6 100644
                !pcSamplingEnabled       ? "off"
                : pcSampling.envSampling ? "on (environment)"
                                         : "available to the agent (set up on "
-@@ -1583,7 +1747,18 @@ private:
-     // change the state once CUPTI is attached again.
+@@ -1578,12 +1821,18 @@ private:
+   // False (retried) while a stream capture is in progress.
+   static bool applyAgentConfig(const std::function<void()> &commit) {
+     auto &p = CuptiProfiler::instance();
+-    // Detached, parcagpu sees no driver calls, so the gate can't keep them
+-    // out of a PC sampling state change: commit (a retry doesn't), and
+-    // change the state once CUPTI is attached again.
++    // Detached by the attach cycle, so PC sampling is set up on no context:
++    // done, unless the agent grants a device or wants blocking calls or
++    // every kernel, which need CUPTI attached again now.
      if (p.cuptiDetached.load(std::memory_order_acquire)) {
        p.pcSampling.commitAgentConfig(commit);
 -      return false;
 +      if (!p.cycleDetached)
 +        return false;
-+      // Detached by the attach cycle, so PC sampling is set up on no
-+      // context: done, unless the agent grants a device or wants blocking
-+      // calls or every kernel, which need CUPTI attached again now.
-+      const AgentConfig cfg = agentCtlConfig();
-+      if ((p.pcSamplingEnabled && cfg.active && cfg.devices != 0) ||
-+          p.needsEveryCall()) {
++      if (p.pcMayRun() || p.needsEveryCall()) {
 +        p.attachRequested.store(true, std::memory_order_release);
 +        return false;
 +      }
@@ -580,18 +793,20 @@ index e8c69f3..14196e6 100644
      }
      bool done;
      {
-@@ -2061,6 +2236,10 @@ private:
+@@ -2061,6 +2310,12 @@ private:
            else
              launchCorrelationId = correlationId;
  
-+          if (isKernelLaunchCb && cbdata->context != t_lastLaunchContext &&
-+              g_attachCycling.load(std::memory_order_relaxed))
-+            profiler.onLaunchContext(cbdata->context);
++          if (isKernelLaunchCb && !isBlocking) {
++            if (cbdata->context != t_lastLaunchContext &&
++                g_attachCycling.load(std::memory_order_relaxed))
++              profiler.onLaunchContext(cbdata->context);
++          }
 +
            // A launch: turn kernel activity on or off if due, and note
            // whether it is on.
            if (!isBlocking) {
-@@ -2151,6 +2330,18 @@ private:
+@@ -2151,6 +2406,18 @@ private:
            return;
          }
  
@@ -611,10 +826,18 @@ index e8c69f3..14196e6 100644
          const uint64_t blockingEndNs =
              isBlocking && blockingTimed() ? nowNs() : 0;
 diff --git a/src/env_config.cpp b/src/env_config.cpp
-index f55ff3e..81636b4 100644
+index f55ff3e..d75f0e3 100644
 --- a/src/env_config.cpp
 +++ b/src/env_config.cpp
-@@ -29,6 +29,8 @@ static const char *knownVars[] = {
+@@ -22,6 +22,7 @@ static const char *knownVars[] = {
+     "PARCAGPU_RATE_LIMIT",
+     "PARCAGPU_GRAPH_RATE_LIMIT",
+     "PARCAGPU_SAMPLING_FACTOR",
++    "PARCAGPU_PC_SAMPLING",
+     "PARCAGPU_PC_SAMPLING_RATE",
+     "PARCAGPU_PC_HW_BUFFER_MB",
+     "PARCAGPU_GATE_STATS",
+@@ -29,6 +30,8 @@ static const char *knownVars[] = {
      "PARCAGPU_BLOCKING_THRESHOLD_US",
      "PARCAGPU_KERNEL_ACTIVITY_WINDOW_MS",
      "PARCAGPU_KERNEL_ACTIVITY_GAP_MS",
@@ -623,7 +846,20 @@ index f55ff3e..81636b4 100644
  };
  static constexpr size_t numKnownVars = sizeof(knownVars) / sizeof(knownVars[0]);
  
-@@ -155,6 +157,20 @@ void validateEnvVars() {
+@@ -109,6 +112,12 @@ void validateEnvVars() {
+     }
+   }
+ 
++  val = std::getenv("PARCAGPU_PC_SAMPLING");
++  if (val && std::strcmp(val, "0") != 0 && std::strcmp(val, "1") != 0) {
++    PLOG_WARN(0, kComponent,
++              "PARCAGPU_PC_SAMPLING=%s invalid (must be 0 or 1), ignored", val);
++  }
++
+   val = std::getenv("PARCAGPU_PC_SAMPLING_RATE");
+   if (val) {
+     double r = std::atof(val);
+@@ -155,6 +164,20 @@ void validateEnvVars() {
                val);
    }
  
@@ -697,6 +933,45 @@ index 08469aa..4959745 100644
    // Launches since init, and those of them made with kernel activity on:
    // kernel launches, and graph launches (of which dropped had their records
    // dropped).
+diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
+index db7cba3..35b5432 100644
+--- a/src/pc_sampling.cpp
++++ b/src/pc_sampling.cpp
+@@ -507,7 +507,21 @@ bool PCSampling::envRequested() {
+   return getenv("PARCAGPU_PC_SAMPLING_RATE") != nullptr;
+ }
+ 
++bool PCSampling::envDisabled() {
++  const char *v = getenv("PARCAGPU_PC_SAMPLING");
++  return v && strcmp(v, "0") == 0;
++}
++
+ bool PCSampling::isSupported(bool agentControl) {
++  // PARCAGPU_PC_SAMPLING=0: no PC sampling, whatever the agent or the rest
++  // of the environment asks. The process then never loads libnvperf_host,
++  // and under the attach cycle it keeps no CUPTI subscription at all while
++  // detached (CuptiProfiler::subscribeResources), which costs about 1% of a
++  // launch-bound process's throughput.
++  if (envDisabled()) {
++    PLOG_DEBUG(kLogComponent, "PC sampling disabled (PARCAGPU_PC_SAMPLING=0)");
++    return false;
++  }
+   // PC sampling is off by default. Setting PARCAGPU_PC_SAMPLING_RATE to a
+   // non-negative number opts in; the user does not need to also set
+   // PARCAGPU_SAMPLING_FACTOR (it has a default). Under agent control,
+diff --git a/src/pc_sampling.h b/src/pc_sampling.h
+index bbe4a5a..bdf54c1 100644
+--- a/src/pc_sampling.h
++++ b/src/pc_sampling.h
+@@ -102,6 +102,8 @@ public:
+ 
+   // True when PARCAGPU_PC_SAMPLING_RATE asks for PC sampling.
+   static bool envRequested();
++  // PARCAGPU_PC_SAMPLING=0: never PC sample.
++  static bool envDisabled();
+ 
+   // Check if PC sampling is supported (CUPTI >= 12.8.1). Off unless asked
+   // for by PARCAGPU_PC_SAMPLING_RATE or possible through agent control.
 diff --git a/test/agentctl/agentctl_test.go b/test/agentctl/agentctl_test.go
 index 4d454d8..619b8f1 100644
 --- a/test/agentctl/agentctl_test.go
@@ -714,12 +989,51 @@ index 4d454d8..619b8f1 100644
  		"--num-gpus=1", "--launch-rate=2000")
  	p.devices(1)
  	slow := func(what string) {
+diff --git a/test/mock_cupti.c b/test/mock_cupti.c
+index 96d21de..12b99fa 100644
+--- a/test/mock_cupti.c
++++ b/test/mock_cupti.c
+@@ -868,6 +868,34 @@ void __mock_cupti_fire_resource_callbacks(int num_contexts) {
+     __mock_reload_module(&resData, &modData);
+ }
+ 
++// MOCK_MODULE_LOAD_AT_MS: a module loaded mid-run. As in CUPTI, its
++// MODULE_LOADED reaches only a subscriber that exists then and has resource
++// callbacks enabled; a later subscriber never hears of it.
++void __mock_cupti_load_module_late(void) {
++  const int delivered =
++      __cupti_subscribed && __cupti_runtime_api_callback &&
++      __mock_cupti_is_callback_enabled(CUPTI_CB_DOMAIN_RESOURCE,
++                                       CUPTI_CBID_RESOURCE_MODULE_LOADED);
++  fprintf(stderr, "[MOCK_CUPTI] late module load: %s\n",
++          delivered ? "delivered" : "no subscriber for it");
++  if (!delivered)
++    return;
++  __load_cubin();
++  static const char fake[] = {0x7f, 'E', 'L', 'F', 0, 0, 0, 0,
++                              1,    0,   0,   0,   0, 0, 0, 0};
++  CUpti_ModuleResourceData modData;
++  memset(&modData, 0, sizeof(modData));
++  modData.pCubin = __cubin_data ? __cubin_data : fake;
++  modData.cubinSize = __cubin_data ? __cubin_size : sizeof(fake);
++  CUpti_ResourceData resData;
++  memset(&resData, 0, sizeof(resData));
++  resData.context = (CUcontext)(uintptr_t)0x1;
++  resData.resourceDescriptor = &modData;
++  __cupti_runtime_api_callback(__cupti_runtime_api_userdata,
++                               CUPTI_CB_DOMAIN_RESOURCE,
++                               CUPTI_CBID_RESOURCE_MODULE_LOADED, &resData);
++}
++
+ CUptiResult cuptiActivityDisable(CUpti_ActivityKind kind) {
+   (void)kind;
+   return CUPTI_SUCCESS;
 diff --git a/test/test-attach-cycle.sh b/test/test-attach-cycle.sh
 new file mode 100755
-index 0000000..1dfd33e
+index 0000000..31ab27f
 --- /dev/null
 +++ b/test/test-attach-cycle.sh
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,115 @@
 +#!/bin/bash
 +# Drives test_cupti_prof against mock CUPTI with a short attach cycle and
 +# checks that parcagpu detaches CUPTI (unsubscribe, then cuptiFinalize) and
@@ -750,6 +1064,8 @@ index 0000000..1dfd33e
 +count() { grep -c "\[MOCK_CUPTI\] $1()" "$LOG" || true; }
 +
 +fail=0
++# CUPTI_DRIVER_TRACE_CBID_cuModuleLoad
++MODULE_LOAD_CBID=18
 +
 +# 200 ms attached, 300 ms detached, and the release thread's 100 ms settle
 +# time: about 5 cycles in 3 s.
@@ -777,6 +1093,51 @@ index 0000000..1dfd33e
 +  fail=1
 +}
 +
++# A module loaded while detached reaches parcagpu: CUPTI reports a module
++# load only to the subscriber of the moment, so with PC sampling possible
++# parcagpu keeps a resource-only subscription through the detached period.
++# 200 ms attached, then detached for 2 s; the module loads 1.5 s in.
++run PARCAGPU_DEBUG=1 PARCAGPU_ATTACH_MS=200 PARCAGPU_DETACH_MS=2000 \
++  MOCK_MODULE_LOAD_AT_MS=1500
++if ! grep -q 'late module load: delivered' "$LOG"; then
++  echo "FAIL: a module loaded while detached never reached a subscriber"
++  fail=1
++fi
++loads=$(grep -c 'Module loaded' "$LOG" || true)
++echo "module loaded while detached: $loads module loads seen"
++if [ "$loads" -lt 2 ]; then
++  echo "FAIL: expected the late module load to be seen, got $loads loads"
++  fail=1
++fi
++# The resource-only subscription enables no launch callbacks: the only
++# driver API callback it enables is cuModuleLoad (whose file name labels the
++# module), and kernel activity stays off.
++if ! awk -v ml="$MODULE_LOAD_CBID" '
++    /\[MOCK_CUPTI\] cuptiFinalize\(\)/ { d = 1; next }
++    d && /cuptiSubscribe\(\)/ { r = 1; n++; next }
++    /CUPTI subscribed to resource callbacks/ { r = 0; d = 0 }
++    r && /cuptiEnableDomain\(enable=1, domain=1\)/ { bad = 1 }
++    r && /cuptiActivityEnable/ { bad = 1 }
++    r && match($0, /cuptiEnableCallback\(enable=1, domain=1, cbid=[0-9]+/) {
++      c = substr($0, RSTART, RLENGTH); sub(/.*cbid=/, "", c); if (c != ml) bad = 1 }
++    END { exit bad || n == 0 }' "$LOG"; then
++  echo "FAIL: the resource-only subscription enabled more than cuModuleLoad"
++  fail=1
++fi
++
++# PARCAGPU_PC_SAMPLING=0: no PC sampling, so no subscription while detached.
++run PARCAGPU_DEBUG=1 PARCAGPU_ATTACH_MS=200 PARCAGPU_DETACH_MS=2000 \
++  PARCAGPU_PC_SAMPLING=0 MOCK_MODULE_LOAD_AT_MS=1500
++if grep -q 'CUPTI subscribed to resource callbacks' "$LOG"; then
++  echo "FAIL: PARCAGPU_PC_SAMPLING=0 still subscribed while detached"
++  fail=1
++fi
++grep -q 'PC sampling disabled (PARCAGPU_PC_SAMPLING=0)' "$LOG" || {
++  echo "FAIL: PARCAGPU_PC_SAMPLING=0 didn't turn PC sampling off"
++  fail=1
++}
++echo "PARCAGPU_PC_SAMPLING=0: no subscription while detached"
++
 +# Kept attached.
 +run PARCAGPU_ATTACH_MS=200 PARCAGPU_DETACH_MS=0
 +finalizes=$(count cuptiFinalize)
@@ -790,15 +1151,16 @@ index 0000000..1dfd33e
 +exit "$fail"
 diff --git a/test/test_attach_cycle.cpp b/test/test_attach_cycle.cpp
 new file mode 100644
-index 0000000..a5fe9e7
+index 0000000..a77546c
 --- /dev/null
 +++ b/test/test_attach_cycle.cpp
-@@ -0,0 +1,117 @@
-+// test_attach_cycle.cpp: unit test for the attach cycle (src/attach_cycle.h)
-+// on a fake clock: when CUPTI detaches and attaches again, and that
-+// kernel_stats scale up to the launches made while detached.
-+//
-+// Build and run: make test-attach-cycle.
+@@ -0,0 +1,112 @@
++// Copyright 2026 The Parca Authors
++// SPDX-License-Identifier: Apache-2.0
++
++// Unit test for the attach cycle (src/attach_cycle.h) on a fake clock: when
++// CUPTI detaches and attaches again, and that the launches estimated while
++// detached scale the recorded ones up to every launch.
 +
 +#include "attach_cycle.h"
 +#include "kernel_activity.h"
@@ -824,14 +1186,8 @@ index 0000000..a5fe9e7
 +    }                                                                          \
 +  } while (0)
 +
-+bool g_on = true;
-+bool fakeSet(bool on) {
-+  g_on = on;
-+  return true;
-+}
-+
-+AttachCycle::Launches counts(const Switch &s) {
-+  const auto l = s.launches();
++AttachCycle::Launches counts(const Switch &activity) {
++  const auto l = activity.launches();
 +  return {l.all, l.graphAll};
 +}
 +
@@ -861,38 +1217,38 @@ index 0000000..a5fe9e7
 +}
 +
 +// A process launching at a steady 3,000 kernels and 10 graphs per second,
-+// over ten cycles of 2 s attached and 18 s detached: the launches counted
-+// while attached plus those estimated at each attach add up to all of
-+// them, so kernel_stats (Switch::scale) scale the recorded ones up to all.
++// over ten cycles of 2 s attached and 18 s detached: the launches seen while
++// attached plus those estimated at each attach add up to all of them, so
++// kernel_stats scale the recorded ones by 10.
 +void testScale() {
-+  Switch s;
-+  s.init(fakeSet, true, 10 * kMs, 0);
-+  const Switch::Inputs always{/*consumer=*/true, /*always=*/true};
 +  AttachCycle c;
 +  uint64_t t = 0;
-+  c.init(2000 * kMs, 18000 * kMs, t, counts(s));
-+  const auto from = s.launches();
++  Switch activity;
++  activity.init([](bool) { return true; }, true, 0, 0);
++  c.init(2000 * kMs, 18000 * kMs, t, counts(activity));
++  const auto from = activity.launches();
 +  uint64_t made = 0;
 +  for (int cycle = 0; cycle < 10; cycle++) {
 +    // Attached: 1 ms steps of 3 launches, and a graph launch every 100 ms.
 +    for (int ms = 0; ms < 2000; ms++, t += kMs) {
 +      for (int i = 0; i < 3; i++)
-+        s.onCall(t, /*launch=*/true, always);
-+      if (ms % 100 == 0)
-+        s.onCall(t, /*launch=*/true, always, false, /*graph=*/true);
++        activity.onCall(t, true, {true, true}, false, false);
++      if (ms % 100 == 0) {
++        activity.onCall(t, true, {true, true}, false, true);
++        made++;
++      }
 +      made += 3;
 +    }
 +    CHECK(c.detachDue(t));
-+    c.onDetached(t, counts(s));
++    c.onDetached(t, counts(activity));
 +    t += 18000 * kMs;
-+    made += 3 * 18000;
++    made += 3 * 18000 + 180;
 +    CHECK(c.attachDue(t));
-+    const auto unseen = c.onAttached(t, counts(s));
-+    s.addUnseen(unseen.eager, unseen.graph);
++    const auto unseen = c.onAttached(t, counts(activity));
++    activity.addUnseen(unseen.eager, unseen.graph);
 +  }
-+  const auto to = s.launches();
-+  CHECK(to.all - from.all == made);
-+  CHECK(to.graphAll - from.graphAll == 10 * 200);
++  const auto to = activity.launches();
++  CHECK(to.all - from.all + to.graphAll - from.graphAll == made);
 +  const auto scale = Switch::scale(from, to);
 +  CHECK(std::fabs(scale.eager - 10.0) < 1e-9);
 +  CHECK(std::fabs(scale.graph - 10.0) < 1e-9);
@@ -911,6 +1267,39 @@ index 0000000..a5fe9e7
 +  std::printf("test_attach_cycle: ok\n");
 +  return 0;
 +}
--- 
-2.53.0
-
+diff --git a/test/test_cupti_prof.c b/test/test_cupti_prof.c
+index 03c1bb1..ce87ecb 100644
+--- a/test/test_cupti_prof.c
++++ b/test/test_cupti_prof.c
+@@ -1061,6 +1061,17 @@ void run_test(TestConfig *config, KernelNameList *kernel_names) {
+ // Main
+ //=============================================================================
+ 
++// MOCK_MODULE_LOAD_AT_MS=N: load a module N ms into the run (mock_cupti.c).
++static void *late_module_thread(void *arg) {
++  const long ms = (long)(intptr_t)arg;
++  usleep((useconds_t)(ms * 1000));
++  void (*load)(void) =
++      (void (*)(void))dlsym(RTLD_DEFAULT, "__mock_cupti_load_module_late");
++  if (load)
++    load();
++  return NULL;
++}
++
+ int main(int argc, char **argv) {
+   const char *lib_path;
+   TestConfig config = parse_args(argc, argv, &lib_path);
+@@ -1180,6 +1191,13 @@ int main(int argc, char **argv) {
+   if (fireResourceCbs) {
+     fireResourceCbs(config.num_gpus);
+   }
++  const char *lateModule = getenv("MOCK_MODULE_LOAD_AT_MS");
++  if (lateModule) {
++    pthread_t lateThread;
++    if (pthread_create(&lateThread, NULL, late_module_thread,
++                       (void *)(intptr_t)atol(lateModule)) == 0)
++      pthread_detach(lateThread);
++  }
+ 
+   // Load kernel names if specified
+   KernelNameList *kernel_names = NULL;
