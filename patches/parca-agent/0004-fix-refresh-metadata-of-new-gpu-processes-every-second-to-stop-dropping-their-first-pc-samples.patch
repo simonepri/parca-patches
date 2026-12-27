@@ -25,7 +25,7 @@ process that appears later gets its own window.
  2 files changed, 65 insertions(+), 4 deletions(-)
 
 diff --git a/parcagpu/control/scheduler.go b/parcagpu/control/scheduler.go
-index 0d1a802..a75657c 100644
+index b2f7b75..3a25aed 100644
 --- a/parcagpu/control/scheduler.go
 +++ b/parcagpu/control/scheduler.go
 @@ -62,6 +62,18 @@ type procSettings struct {
@@ -64,7 +64,7 @@ index 0d1a802..a75657c 100644
  	for key, t := range s.turns {
  		s.holderGauge.WithLabelValues(key).Set(float64(t.pid))
  		if t.pid == 0 && len(cands[key]) == 0 {
-@@ -393,8 +406,9 @@ func (s *scheduler) match() {
+@@ -396,8 +409,9 @@ func (s *scheduler) match() {
  }
  
  // write sends each process the configuration its turns call for, where it
@@ -76,17 +76,17 @@ index 0d1a802..a75657c 100644
  	masks := map[int]uint32{}
  	for key, t := range s.turns {
  		if p := s.procs[t.pid]; p != nil && !t.releasing {
-@@ -402,6 +416,9 @@ func (s *scheduler) write() {
+@@ -411,6 +425,9 @@ func (s *scheduler) write() {
+ 			p.written = nil
+ 			continue
  		}
- 	}
- 	for pid, p := range s.procs {
 +		if p.seen.IsZero() {
 +			p.seen = now
 +		}
  		cfg := ctlConfig{
  			Pc_sampling_devices:   masks[pid],
  			Pc_sampling_factor:    p.settings.factor,
-@@ -416,6 +433,10 @@ func (s *scheduler) write() {
+@@ -425,6 +442,10 @@ func (s *scheduler) write() {
  		if p.schema >= v3Schema {
  			cfg.Pc_hw_buffer_mb = p.settings.pcHWBufferMB
  			cfg.Metadata_refresh_ms = p.settings.metadataRefreshMs
@@ -98,7 +98,7 @@ index 0d1a802..a75657c 100644
  		}
  		var b bytes.Buffer
 diff --git a/parcagpu/control/scheduler_test.go b/parcagpu/control/scheduler_test.go
-index b13aad8..ac70840 100644
+index 554ead7..cc9d81b 100644
 --- a/parcagpu/control/scheduler_test.go
 +++ b/parcagpu/control/scheduler_test.go
 @@ -264,7 +264,9 @@ func TestSingleCandidate(t *testing.T) {
@@ -120,9 +120,9 @@ index b13aad8..ac70840 100644
  	if c := cur.cfg; c.Pc_hw_buffer_mb != 64 || c.Metadata_refresh_ms != 5000 || c.Blocking_threshold_us != 50 {
  		t.Errorf("schema 3: %+v", c)
  	}
-@@ -557,3 +560,40 @@ func TestForeignRegionTakesNoTurn(t *testing.T) {
- 		t.Errorf("hand-over timeouts %v, want 0", got)
- 	}
+@@ -636,3 +639,40 @@ func TestForeignSamplerBlocksScopeKey(t *testing.T) {
+ 		}
+ 	})
  }
 +
 +// A process is told to refresh its metadata every joinRefresh for its first
