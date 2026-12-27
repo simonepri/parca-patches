@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
-Date: Mon, 14 Dec 2026 21:35:24 +0000
+Date: Mon, 14 Dec 2026 16:35:01 +0000
 Subject: [PATCH] fix: skip PC sampling turns for processes whose region
  another agent owns
 
@@ -14,19 +14,13 @@ hand-over times out, while the processes this agent does control wait.
 Leave a process out of the candidates while this agent doesn't own its
 region, through the procctl client's Owned. It takes turns again once
 this agent owns the region.
-
-TestForeignRegionTakesNoTurn runs the scheduler over three processes on
-one GPU, one of which another agent owns (its writes fail and Owned is
-false). Over 40 turns the foreign process must never hold the turn, the
-two owned processes must both sample, and no hand-over may time out.
-Without the fix the foreign process gets a turn and holds it.
 ---
- parcagpu/control/scheduler.go      | 10 +++++++++-
- parcagpu/control/scheduler_test.go | 32 ++++++++++++++++++++++++++++++
- 2 files changed, 41 insertions(+), 1 deletion(-)
+ parcagpu/control/scheduler.go      |  27 +++++--
+ parcagpu/control/scheduler_test.go | 113 ++++++++++++++++++++++++++++-
+ 2 files changed, 134 insertions(+), 6 deletions(-)
 
 diff --git a/parcagpu/control/scheduler.go b/parcagpu/control/scheduler.go
-index 6001675..0d1a802 100644
+index 6001675..b2f7b75 100644
 --- a/parcagpu/control/scheduler.go
 +++ b/parcagpu/control/scheduler.go
 @@ -133,6 +133,10 @@ func (c *schedConfig) label(i int) string {
@@ -53,8 +47,46 @@ index 6001675..0d1a802 100644
  			continue
  		}
  		for i := range p.state.Devices[:p.state.Num_devices] {
+@@ -312,8 +320,10 @@ func (s *scheduler) tick(now time.Time) {
+ 
+ func (s *scheduler) advance(key string, t *turnState, cands []int, now time.Time) {
+ 	if t.pid != 0 && !slices.Contains(cands, t.pid) {
+-		if s.procs[t.pid] == nil {
+-			// Exited: nothing left to release.
++		if p := s.procs[t.pid]; p == nil || !p.t.Owned() {
++			// Exited, or another agent took its region: this agent can neither
++			// write to it nor wait for it to confirm a release, so drop it. The
++			// check below still waits if it keeps sampling.
+ 			t.last, t.pid, t.releasing = t.pid, 0, false
+ 		} else if !t.releasing {
+ 			// Idle: take the GPU back, as at the end of a turn.
+@@ -335,8 +345,9 @@ func (s *scheduler) advance(key string, t *turnState, cands []int, now time.Time
+ 	}
+ 	if t.pid == 0 && len(cands) > 0 {
+ 		// Whoever still samples here (a previous agent's holder, say) keeps
+-		// it if it is a candidate; else wait until it has stopped (it is told
+-		// to). Otherwise the next in turn.
++		// it if it is a candidate; else wait until it has stopped (an owned
++		// process is told to; a foreign one stops on its own agent's turn).
++		// Otherwise the next in turn.
+ 		pid := next(cands, t.last)
+ 		for c, p := range s.procs {
+ 			if !sampling(p, s.slots(p, key)) {
+@@ -394,6 +405,12 @@ func (s *scheduler) write() {
+ 		}
+ 	}
+ 	for pid, p := range s.procs {
++		// Another agent owns the region; writes would fail, so skip and drop
++		// any cached payload in case ownership returns after it changed it.
++		if !p.t.Owned() {
++			p.written = nil
++			continue
++		}
+ 		cfg := ctlConfig{
+ 			Pc_sampling_devices:   masks[pid],
+ 			Pc_sampling_factor:    p.settings.factor,
 diff --git a/parcagpu/control/scheduler_test.go b/parcagpu/control/scheduler_test.go
-index 33007c9..b13aad8 100644
+index 33007c9..554ead7 100644
 --- a/parcagpu/control/scheduler_test.go
 +++ b/parcagpu/control/scheduler_test.go
 @@ -16,6 +16,7 @@ package control
@@ -65,7 +97,7 @@ index 33007c9..b13aad8 100644
  	"io"
  	"log/slog"
  	"slices"
-@@ -40,9 +41,15 @@ type fakeProc struct {
+@@ -40,11 +41,17 @@ type fakeProc struct {
  	gen, applied uint64
  	cfg          ctlConfig
  	writes       int
@@ -75,13 +107,16 @@ index 33007c9..b13aad8 100644
 +func (f *fakeProc) Owned() bool { return !f.foreign }
 +
  func (f *fakeProc) Write(b []byte) (uint64, error) {
+-	f.gen += 2
+ 	f.writes++
 +	if f.foreign {
 +		return 0, errors.New("procctl: not the region owner")
 +	}
- 	f.gen += 2
- 	f.writes++
++	f.gen += 2
  	if !f.stuck {
-@@ -525,3 +532,28 @@ func TestV3KnobsBySchema(t *testing.T) {
+ 		_ = binary.Read(bytes.NewReader(b), binary.LittleEndian, &f.cfg)
+ 		f.applied = f.gen
+@@ -525,3 +532,107 @@ func TestV3KnobsBySchema(t *testing.T) {
  		t.Errorf("schema 2: %+v", c)
  	}
  }
@@ -109,6 +144,85 @@ index 33007c9..b13aad8 100644
 +	if got := testutil.ToFloat64(h.s.timeouts); got != 0 {
 +		t.Errorf("hand-over timeouts %v, want 0", got)
 +	}
++	if foreign.writes != 0 {
++		t.Errorf("foreign process Write calls %d, want 0", foreign.writes)
++	}
++}
++
++// A holder whose region another agent takes over mid-turn is dropped like an
++// exited one: this agent can't write its release or wait for it to confirm,
++// so the turn passes on without the hand-over timing out again and again.
++func TestHolderLosingOwnershipPassesTurn(t *testing.T) {
++	a, b := proc(10, "A"), proc(20, "A")
++	h := newHarness(t, ScopeGPU, a, b)
++	for i := 0; i < 8 && h.sampler("A") == 0; i++ {
++		h.step(250 * time.Millisecond)
++	}
++	holder := h.sampler("A")
++	if holder == 0 {
++		t.Fatal("no process took a turn")
++	}
++	lost, other := a, b
++	if holder == 20 {
++		lost, other = b, a
++	}
++	lost.foreign = true
++	lost.cfg.Pc_sampling_devices = 0 // its new agent stops it
++	for i := 0; i < 8; i++ {
++		h.step(250 * time.Millisecond)
++	}
++	if !other.on("A") {
++		t.Errorf("owned process %d did not get the turn after %d lost its region", other.pid, lost.pid)
++	}
++	if got := testutil.ToFloat64(h.s.timeouts); got != 0 {
++		t.Errorf("hand-over timeouts %v, want 0", got)
++	}
++}
++
++// A foreign process actively sampling under another agent's control blocks
++// owned candidates that share its scope key until it stops, without blocking
++// other keys (other GPUs under ScopeGPU; under ScopeNode every process shares
++// the node key).
++func TestForeignSamplerBlocksScopeKey(t *testing.T) {
++	t.Run(ScopeGPU, func(t *testing.T) {
++		foreign := proc(10, "A", "B")
++		foreign.foreign = true
++		foreign.cfg.Pc_sampling_devices = 1 // sampling GPU A under another agent
++		onA, onB := proc(20, "A"), proc(30, "B")
++		h := newHarness(t, ScopeGPU, foreign, onA, onB)
++		for i := 0; i < 8; i++ {
++			h.step(250 * time.Millisecond)
++			if onA.on("A") {
++				t.Fatal("owned process on A granted while foreign process samples A")
++			}
++		}
++		if !onB.on("B") {
++			t.Error("owned process on B blocked by foreign sampler on A")
++		}
++		foreign.cfg.Pc_sampling_devices = 0
++		h.step(250 * time.Millisecond)
++		if !onA.on("A") {
++			t.Error("owned process on A not granted after foreign sampler stopped")
++		}
++	})
++	t.Run(ScopeNode, func(t *testing.T) {
++		foreign := proc(10, "A")
++		foreign.foreign = true
++		foreign.cfg.Pc_sampling_devices = 1 // sampling GPU A under another agent
++		onB := proc(20, "B")
++		h := newHarness(t, ScopeNode, foreign, onB)
++		for i := 0; i < 8; i++ {
++			h.step(250 * time.Millisecond)
++			if onB.on("B") {
++				t.Fatal("owned process on B granted under ScopeNode while foreign process samples A")
++			}
++		}
++		foreign.cfg.Pc_sampling_devices = 0
++		h.step(250 * time.Millisecond)
++		if !onB.on("B") {
++			t.Error("owned process on B not granted after foreign sampler stopped")
++		}
++	})
 +}
 -- 
 2.53.0
