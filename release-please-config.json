@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
-  "last-release-sha": "ae6ab89762bcaac286fa0fc18c3e548a78088ce7",
+  "last-release-sha": "e56886ca75b8fb6dad7c8073624253f3ba4afd02",
   "packages": {
     "patches/parca": {
       "component": "parca",
