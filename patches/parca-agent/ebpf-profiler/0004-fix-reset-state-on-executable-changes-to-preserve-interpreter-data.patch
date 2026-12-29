@@ -1,25 +1,151 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 00:06:36 +0000
-Subject: [PATCH] processmanager: reset process state on exec
+Subject: [PATCH] processmanager: reset process state when the executable changes
 
 When a process execs another binary under the same PID, its old interpreter can delete proc data just written by the new instance.
 
-When the executable path changes, reuse exit cleanup to detach the old interpreters and probes before synchronizing the new image.
+Detect the exec from a hash of /proc/PID/auxv, checked before the first new mapping attaches and again after the maps read, and handle it as exit plus PID reuse: detach the old image's interpreters and probes and swap in new process metadata under one lock, then synchronize again.
 ---
- processmanager/exec_test.go     | 114 ++++++++++++++++++++++++++++++++
- processmanager/probeattacher.go |   7 +-
- processmanager/processinfo.go   |  49 +++++++-------
- processmanager/types.go         |   4 +-
- 4 files changed, 145 insertions(+), 29 deletions(-)
- create mode 100644 processmanager/exec_test.go
+ process/coredump.go                |   8 +
+ process/process.go                 |  21 ++
+ process/process_test.go            |  28 +++
+ process/types.go                   |   3 +
+ processmanager/exec_test.go        | 457 +++++++++++++++++++++++++++++++++++++
+ processmanager/probeattacher.go    |   7 +-
+ processmanager/processinfo.go      | 144 +++++++++---
+ processmanager/processinfo_test.go |   5 +
+ processmanager/types.go            |   4 +-
+ 9 files changed, 636 insertions(+), 41 deletions(-)
 
+diff --git a/process/coredump.go b/process/coredump.go
+index 5e0cce3e..0bd385e5 100644
+--- a/process/coredump.go
++++ b/process/coredump.go
+@@ -51,6 +51,9 @@ type CoredumpProcess struct {
+ 	// execPhdrPtr points to the main executable's program headers.
+ 	execPhdrPtr libpf.Address
+ 
++	// auxvHash stores the hash of the NT_AUXV note.
++	auxvHash uint64
++
+ 	// hasMusl is set if musl c-library is detected in this coredump. This
+ 	// is needed when opening ELF inside coredump as musl and glibc have
+ 	// differences how they handle the dynamic table.
+@@ -221,6 +224,10 @@ func (cd *CoredumpProcess) GetExe() (libpf.String, error) {
+ 	return cd.fname, nil
+ }
+ 
++func (cd *CoredumpProcess) GetAuxvHash() (uint64, error) {
++	return cd.auxvHash, nil
++}
++
+ // IterateMappings implements the Process interface.
+ func (cd *CoredumpProcess) IterateMappings(callback func(m RawMapping) bool) (uint32, error) {
+ 	for _, m := range cd.mappings {
+@@ -390,6 +397,7 @@ func (cd *CoredumpProcess) parseMappings(desc []byte,
+ 
+ // parseAuxVector processes a CORE/NT_AUXV note.
+ func (cd *CoredumpProcess) parseAuxVector(desc []byte, vaddrToMappings map[uint64]vaddrMappings) {
++	cd.auxvHash = hashAuxv(desc)
+ 	for i := 0; i+16 <= len(desc); i += 16 {
+ 		value := binary.LittleEndian.Uint64(desc[i+8:])
+ 		switch binary.LittleEndian.Uint64(desc[i:]) {
+diff --git a/process/process.go b/process/process.go
+index f04af1f0..5e488033 100644
+--- a/process/process.go
++++ b/process/process.go
+@@ -18,6 +18,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	"github.com/zeebo/xxh3"
+ 	"golang.org/x/sys/unix"
+ 
+ 	"go.opentelemetry.io/ebpf-profiler/internal/log"
+@@ -95,6 +96,26 @@ func (sp *systemProcess) GetExe() (libpf.String, error) {
+ 	return libpf.Intern(str), nil
+ }
+ 
++func hashAuxv(data []byte) uint64 {
++	if len(data) == 0 {
++		return 0
++	}
++	h := xxh3.Hash(data)
++	if h == 0 {
++		// Zero is reserved for unknown auxv hashes.
++		return 1
++	}
++	return h
++}
++
++func (sp *systemProcess) GetAuxvHash() (uint64, error) {
++	data, err := os.ReadFile(sp.procBase + "auxv")
++	if err != nil {
++		return 0, err
++	}
++	return hashAuxv(data), nil
++}
++
+ func (sp *systemProcess) GetProcessMeta(enrichers []MetaEnricher) Meta {
+ 	exePath, _ := sp.GetExe()
+ 
+diff --git a/process/process_test.go b/process/process_test.go
+index 10398d8f..f7e385c2 100644
+--- a/process/process_test.go
++++ b/process/process_test.go
+@@ -310,3 +310,31 @@ func TestCalculateMappingFileIDNotExist(t *testing.T) {
+ 	})
+ 	require.ErrorIs(t, err, os.ErrNotExist)
+ }
++
++func TestGetAuxvHash(t *testing.T) {
++	dir := t.TempDir()
++	pid := libpf.PID(os.Getpid())
++	sp := New(pid, pid).(*systemProcess)
++	sp.procBase = dir + "/"
++
++	_, err := sp.GetAuxvHash()
++	require.ErrorIs(t, err, os.ErrNotExist)
++
++	require.NoError(t, os.WriteFile(dir+"/auxv", nil, 0o600))
++	hEmpty, err := sp.GetAuxvHash()
++	require.NoError(t, err)
++	require.Zero(t, hEmpty)
++
++	auxv1 := []byte{0x03, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x10, 0x40, 0, 0, 0, 0, 0}
++	require.NoError(t, os.WriteFile(dir+"/auxv", auxv1, 0o600))
++	h1, err := sp.GetAuxvHash()
++	require.NoError(t, err)
++	require.NotZero(t, h1)
++
++	auxv2 := []byte{0x03, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x20, 0x40, 0, 0, 0, 0, 0}
++	require.NoError(t, os.WriteFile(dir+"/auxv", auxv2, 0o600))
++	h2, err := sp.GetAuxvHash()
++	require.NoError(t, err)
++	require.NotZero(t, h2)
++	require.NotEqual(t, h1, h2)
++}
+diff --git a/process/types.go b/process/types.go
+index 4e884bd5..2771d309 100644
+--- a/process/types.go
++++ b/process/types.go
+@@ -139,6 +139,9 @@ type Process interface {
+ 	// GetExe returns the executable path of the process.
+ 	GetExe() (libpf.String, error)
+ 
++	// GetAuxvHash returns a hash of the auxiliary vector (auxv), or 0 if unavailable.
++	GetAuxvHash() (uint64, error)
++
+ 	// IterateMappings parses process memory mappings and calls the
+ 	// callback for each mapping. The RawMapping's Path field may reference
+ 	// an internal buffer that is recycled after the iteration completes;
 diff --git a/processmanager/exec_test.go b/processmanager/exec_test.go
 new file mode 100644
-index 00000000..ea96c691
+index 00000000..63158a0c
 --- /dev/null
 +++ b/processmanager/exec_test.go
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,457 @@
 +// Copyright The OpenTelemetry Authors
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -27,6 +153,8 @@ index 00000000..ea96c691
 +
 +import (
 +	"debug/elf"
++	"encoding/binary"
++	"io/fs"
 +	"os"
 +	"testing"
 +	"time"
@@ -40,6 +168,7 @@ index 00000000..ea96c691
 +	"go.opentelemetry.io/ebpf-profiler/libpf"
 +	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 +	"go.opentelemetry.io/ebpf-profiler/process"
++	"go.opentelemetry.io/ebpf-profiler/remotememory"
 +	"go.opentelemetry.io/ebpf-profiler/times"
 +)
 +
@@ -64,25 +193,26 @@ index 00000000..ea96c691
 +	pm.RegisterProbeAttacher(probe)
 +
 +	const pid libpf.PID = 123
-+	for idx, image := range []string{"/bin/first", "/bin/second"} {
++	for idx := range 2 {
 +		pm.SynchronizeProcess(&exitingProcess{
 +			testProcess: testProcess{
-+				pid: pid,
-+				exe: libpf.Intern(image),
++				pid:      pid,
++				exe:      libpf.Intern("/bin/app"),
++				auxvHash: uint64(idx + 1),
 +				mappings: []process.RawMapping{{
 +					Vaddr:  0x1000,
 +					Length: 0x1000,
 +					Flags:  elf.PF_R | elf.PF_X,
 +					Device: 1,
 +					Inode:  uint64(idx + 1),
-+					Path:   image,
++					Path:   "/bin/app",
 +				}},
 +			},
 +			elfPath: exe,
 +		})
 +
 +		require.Equal(t, idx+1, maps.entries[pid], "the current image lost its Go proc data")
-+		require.Equal(t, []string{image}, probe.links[pid])
++		require.Equal(t, []string{"/bin/app"}, probe.links[pid])
 +	}
 +
 +	pm.processPIDExit(pid)
@@ -92,6 +222,293 @@ index 00000000..ea96c691
 +	require.Empty(t, probe.links)
 +	require.NoError(t, pm.eim.CleanupUnused(0))
 +	require.Zero(t, maps.loadedStackDeltas)
++}
++
++func TestSynchronizeProcessRenameWithSameAuxvIsNotExec(t *testing.T) {
++	pm, maps, probe, exe := newExecTestManager(t, nil)
++
++	const pid libpf.PID = 123
++	pm.SynchronizeProcess(execTestProcess(pid, "/bin/app", 1, exe))
++	require.Equal(t, 1, maps.writes)
++	require.Equal(t, 1, maps.entries[pid])
++	require.Equal(t, []string{"/bin/app"}, probe.links[pid])
++
++	renamed := execTestProcess(pid, "/bin/app-renamed", 1, exe)
++	renamed.auxvHash = 1
++	renamed.mappings[0].Path = "/bin/app-renamed"
++	pm.SynchronizeProcess(renamed)
++
++	require.Equal(t, 1, maps.writes, "rename with unchanged auxv triggered exec replacement")
++	require.Equal(t, 1, maps.entries[pid])
++	require.Zero(t, maps.missingDeletes)
++	require.Equal(t, []string{"/bin/app"}, probe.links[pid])
++
++	pm.mu.RLock()
++	require.Equal(t, libpf.Intern("/bin/app-renamed"), pm.pidToProcessInfo[pid].meta.Executable)
++	pm.mu.RUnlock()
++
++	pm.processPIDExit(pid)
++	pm.processedUntil(times.GetKTime())
++	require.Empty(t, maps.entries)
++	require.Zero(t, maps.missingDeletes)
++	require.Empty(t, probe.links)
++	require.NoError(t, pm.eim.CleanupUnused(0))
++	require.Zero(t, maps.loadedStackDeltas)
++}
++
++// TestSynchronizeProcessRestartsWhenExecRacesMappingRead covers an exec between
++// the previous auxv read (or GetExe at pass start) and reading the mappings: the
++// pass sees the old path or state at entry, then the new image's mappings and
++// auxv. The old image must still be detached before the new image's proc data is
++// written, and only once.
++func TestSynchronizeProcessRestartsWhenExecRacesMappingRead(t *testing.T) {
++	pm, maps, probe, exe := newExecTestManager(t, nil)
++
++	const pid libpf.PID = 123
++	pm.SynchronizeProcess(execTestProcess(pid, "/bin/first", 1, exe))
++	require.Equal(t, []string{"/bin/first"}, probe.links[pid])
++	firstWrite := maps.entries[pid]
++
++	// GetExe returns the old path once, then the new one; auxv already flipped.
++	second := execTestProcess(pid, "/bin/second", 2, exe)
++	pm.SynchronizeProcess(&racingExecProcess{
++		exitingProcess: second,
++		staleExe:       libpf.Intern("/bin/first"),
++		staleReads:     1,
++	})
++
++	require.Greater(t, maps.entries[pid], firstWrite, "the new image lost its Go proc data")
++	require.Equal(t, []string{"/bin/second"}, probe.links[pid])
++	require.Zero(t, maps.missingDeletes)
++
++	pm.mu.RLock()
++	require.Equal(t, libpf.Intern("/bin/second"), pm.pidToProcessInfo[pid].meta.Executable)
++	require.Equal(t, uint64(2), pm.pidToProcessInfo[pid].auxvHash)
++	pm.mu.RUnlock()
++
++	pm.processPIDExit(pid)
++	pm.processedUntil(times.GetKTime())
++	require.Empty(t, maps.entries)
++	require.Zero(t, maps.missingDeletes)
++	require.Empty(t, probe.links)
++	require.NoError(t, pm.eim.CleanupUnused(0))
++	require.Zero(t, maps.loadedStackDeltas)
++}
++
++// TestSynchronizeProcessPostReadExecDetection verifies that an exec occurring
++// after the primary check (during or after IterateMappings) is caught by the
++// post-read auxv check, releases newly acquired executable references, detaches
++// any newly attached interpreters, and restarts cleanly.
++func TestSynchronizeProcessPostReadExecDetection(t *testing.T) {
++	t.Run("new mappings added", func(t *testing.T) {
++		pm, maps, probe, exe := newExecTestManager(t, nil)
++
++		const pid libpf.PID = 123
++		first := execTestProcess(pid, "/bin/first", 1, exe)
++		second := execTestProcess(pid, "/bin/second", 2, exe)
++
++		pm.SynchronizeProcess(&midReadExecProcess{
++			current: first,
++			next:    second,
++		})
++
++		require.Equal(t, 2, maps.writes)
++		require.Equal(t, 2, maps.entries[pid])
++		require.Zero(t, maps.missingDeletes)
++		require.Equal(t, []string{"/bin/second"}, probe.links[pid])
++
++		pm.mu.RLock()
++		require.Equal(t, libpf.Intern("/bin/second"), pm.pidToProcessInfo[pid].meta.Executable)
++		require.Equal(t, uint64(2), pm.pidToProcessInfo[pid].auxvHash)
++		pm.mu.RUnlock()
++
++		pm.processPIDExit(pid)
++		pm.processedUntil(times.GetKTime())
++		require.Empty(t, maps.entries)
++		require.Zero(t, maps.missingDeletes)
++		require.Empty(t, probe.links)
++		require.NoError(t, pm.eim.CleanupUnused(0))
++		require.Zero(t, maps.loadedStackDeltas)
++	})
++
++	t.Run("mapping removed without new mappings", func(t *testing.T) {
++		pm, maps, probe, exe := newExecTestManager(t, nil)
++		libElf := writeMinimalELF(t)
++
++		const pid libpf.PID = 123
++		initial := &perMappingProcess{
++			exitingProcess: execTestProcess(pid, "/bin/first", 1, exe),
++			paths:          map[uint64]string{0x2000: libElf},
++		}
++		initial.mappings = append(initial.mappings, process.RawMapping{
++			Vaddr:  0x2000,
++			Length: 0x1000,
++			Flags:  elf.PF_R | elf.PF_X,
++			Device: 1,
++			Inode:  10,
++			Path:   "/lib/extra.so",
++		})
++		pm.SynchronizeProcess(initial)
++		require.Equal(t, 1, maps.entries[pid])
++
++		shrunk := execTestProcess(pid, "/bin/first", 1, exe)
++		second := execTestProcess(pid, "/bin/second", 2, exe)
++		pm.SynchronizeProcess(&midReadExecProcess{
++			current: shrunk,
++			next:    second,
++		})
++
++		require.Equal(t, 2, maps.writes)
++		require.Equal(t, 2, maps.entries[pid])
++		require.Zero(t, maps.missingDeletes)
++		require.Equal(t, []string{"/bin/second"}, probe.links[pid])
++
++		pm.mu.RLock()
++		require.Equal(t, libpf.Intern("/bin/second"), pm.pidToProcessInfo[pid].meta.Executable)
++		require.Equal(t, uint64(2), pm.pidToProcessInfo[pid].auxvHash)
++		pm.mu.RUnlock()
++
++		pm.processPIDExit(pid)
++		pm.processedUntil(times.GetKTime())
++		require.Empty(t, maps.entries)
++		require.Zero(t, maps.missingDeletes)
++		require.Empty(t, probe.links)
++		require.NoError(t, pm.eim.CleanupUnused(0))
++		require.Zero(t, maps.loadedStackDeltas)
++	})
++}
++
++// TestSynchronizeProcessKeepsProcessInfoDuringExec checks that the PID keeps a
++// processInfo while the new image's metadata is collected.
++func TestSynchronizeProcessKeepsProcessInfoDuringExec(t *testing.T) {
++	const pid libpf.PID = 123
++	var pm *ProcessManager
++	missing := 0
++	enricher := process.MetaEnricherFunc(func(string, *process.Meta) {
++		if pm == nil {
++			return
++		}
++		pm.mu.RLock()
++		if _, ok := pm.pidToProcessInfo[pid]; !ok {
++			missing++
++		}
++		pm.mu.RUnlock()
++	})
++	var exe string
++	pm, _, _, exe = newExecTestManager(t, []process.MetaEnricher{enricher})
++
++	pm.SynchronizeProcess(execTestProcess(pid, "/bin/first", 1, exe))
++	missing = 0
++	pm.SynchronizeProcess(execTestProcess(pid, "/bin/second", 2, exe))
++	require.Zero(t, missing, "metadata was collected while the PID had no processInfo")
++}
++
++func newExecTestManager(t *testing.T, enrichers []process.MetaEnricher) (
++	*ProcessManager, *execTestMaps, *execTestProbe, string,
++) {
++	t.Helper()
++	exe, err := os.Executable()
++	require.NoError(t, err)
++
++	interpreters := interpreterconfig.NoInterpreters()
++	interpreters.Go = golang.Config{}
++	maps := &execTestMaps{entries: make(map[libpf.PID]int)}
++	pm, err := New(Config{
++		InterpretersConfig:    interpreters,
++		MonitorInterval:       time.Hour,
++		ExecutableUnloadDelay: time.Hour,
++		EbpfHandler:           maps,
++		StackDeltaProvider:    oneBlockDeltaProvider{},
++		ProcessMetaEnrichers:  enrichers,
++	})
++	require.NoError(t, err)
++	t.Cleanup(pm.Close)
++
++	probe := &execTestProbe{links: make(map[libpf.PID][]string)}
++	pm.RegisterProbeAttacher(probe)
++	return pm, maps, probe, exe
++}
++
++func execTestProcess(pid libpf.PID, image string, inode uint64, elfPath string) *exitingProcess {
++	return &exitingProcess{
++		testProcess: testProcess{
++			pid:      pid,
++			exe:      libpf.Intern(image),
++			auxvHash: inode,
++			mappings: []process.RawMapping{{
++				Vaddr:  0x1000,
++				Length: 0x1000,
++				Flags:  elf.PF_R | elf.PF_X,
++				Device: 1,
++				Inode:  inode,
++				Path:   image,
++			}},
++		},
++		elfPath: elfPath,
++	}
++}
++
++// racingExecProcess returns staleExe from the first staleReads GetExe calls, as if
++// the process executed its current image right after they returned.
++type racingExecProcess struct {
++	*exitingProcess
++	staleExe   libpf.String
++	staleReads int
++}
++
++func (p *racingExecProcess) GetExe() (libpf.String, error) {
++	if p.staleReads > 0 {
++		p.staleReads--
++		return p.staleExe, nil
++	}
++	return p.exitingProcess.GetExe()
++}
++
++// midReadExecProcess switches from current to next once IterateMappings finishes,
++// simulating an exec between the primary auxv check and the post-read check.
++type midReadExecProcess struct {
++	current  *exitingProcess
++	next     *exitingProcess
++	switched bool
++}
++
++func (p *midReadExecProcess) active() *exitingProcess {
++	if p.switched {
++		return p.next
++	}
++	return p.current
++}
++
++func (p *midReadExecProcess) PID() libpf.PID                      { return p.active().PID() }
++func (p *midReadExecProcess) GetMachineData() process.MachineData { return p.active().GetMachineData() }
++func (p *midReadExecProcess) GetExe() (libpf.String, error)       { return p.active().GetExe() }
++func (p *midReadExecProcess) GetAuxvHash() (uint64, error)        { return p.active().GetAuxvHash() }
++func (p *midReadExecProcess) GetThreads() ([]process.ThreadInfo, error) {
++	return p.active().GetThreads()
++}
++func (p *midReadExecProcess) GetRemoteMemory() remotememory.RemoteMemory {
++	return p.active().GetRemoteMemory()
++}
++func (p *midReadExecProcess) OpenMappingFile(m *process.RawMapping) (fs.File, error) {
++	return p.active().OpenMappingFile(m)
++}
++func (p *midReadExecProcess) GetMappingFileLastModified(m *process.RawMapping) int64 {
++	return p.active().GetMappingFileLastModified(m)
++}
++func (p *midReadExecProcess) CalculateMappingFileID(m *process.RawMapping) (libpf.FileID, error) {
++	return p.active().CalculateMappingFileID(m)
++}
++func (p *midReadExecProcess) Close() error                      { return p.active().Close() }
++func (p *midReadExecProcess) Open(name string) (fs.File, error) { return p.active().Open(name) }
++
++func (p *midReadExecProcess) GetProcessMeta(enrichers []process.MetaEnricher) process.Meta {
++	return p.active().GetProcessMeta(enrichers)
++}
++
++func (p *midReadExecProcess) IterateMappings(callback func(process.RawMapping) bool) (uint32, error) {
++	n, err := p.active().IterateMappings(callback)
++	p.switched = true
++	return n, err
 +}
 +
 +type execTestMaps struct {
@@ -134,6 +551,58 @@ index 00000000..ea96c691
 +func (p *execTestProbe) Detach(pid libpf.PID) {
 +	delete(p.links, pid)
 +}
++
++type perMappingProcess struct {
++	*exitingProcess
++	paths map[uint64]string
++}
++
++func (p *perMappingProcess) OpenMappingFile(m *process.RawMapping) (fs.File, error) {
++	if path, ok := p.paths[m.Vaddr]; ok {
++		return os.Open(path)
++	}
++	return p.exitingProcess.OpenMappingFile(m)
++}
++
++func (p *perMappingProcess) CalculateMappingFileID(m *process.RawMapping) (libpf.FileID, error) {
++	if path, ok := p.paths[m.Vaddr]; ok {
++		return libpf.FileIDFromExecutableFile(path)
++	}
++	return p.exitingProcess.CalculateMappingFileID(m)
++}
++
++func writeMinimalELF(t *testing.T) string {
++	t.Helper()
++	const hdrSize = 64
++	const phdrSize = 56
++	hdr := elf.Header64{
++		Ident:     [elf.EI_NIDENT]byte{0x7f, 'E', 'L', 'F', byte(elf.ELFCLASS64), byte(elf.ELFDATA2LSB), byte(elf.EV_CURRENT)},
++		Type:      uint16(elf.ET_DYN),
++		Machine:   uint16(pfelf.CurrentMachine),
++		Version:   uint32(elf.EV_CURRENT),
++		Phoff:     hdrSize,
++		Ehsize:    hdrSize,
++		Phentsize: phdrSize,
++		Phnum:     1,
++	}
++	phdr := elf.Prog64{
++		Type:   uint32(elf.PT_LOAD),
++		Flags:  uint32(elf.PF_R | elf.PF_X),
++		Off:    0,
++		Vaddr:  0,
++		Filesz: 0x1000,
++		Memsz:  0x1000,
++		Align:  0x1000,
++	}
++	var buf [0x1000]byte
++	_, err := binary.Encode(buf[:hdrSize], binary.LittleEndian, hdr)
++	require.NoError(t, err)
++	_, err = binary.Encode(buf[hdrSize:hdrSize+phdrSize], binary.LittleEndian, phdr)
++	require.NoError(t, err)
++	path := t.TempDir() + "/minimal.so"
++	require.NoError(t, os.WriteFile(path, buf[:], 0o600))
++	return path
++}
 diff --git a/processmanager/probeattacher.go b/processmanager/probeattacher.go
 index a015a8d2..e8ee6e5e 100644
 --- a/processmanager/probeattacher.go
@@ -165,10 +634,30 @@ index a015a8d2..e8ee6e5e 100644
  	pm.mu.Lock()
  	defer pm.mu.Unlock()
 diff --git a/processmanager/processinfo.go b/processmanager/processinfo.go
-index 756d000d..58541b4d 100644
+index 65056205..8905b332 100644
 --- a/processmanager/processinfo.go
 +++ b/processmanager/processinfo.go
-@@ -495,12 +495,6 @@ func (pm *ProcessManager) processPIDExit(pid libpf.PID) {
+@@ -137,12 +137,18 @@ func (pm *ProcessManager) getOrCreateProcessInfo(pid libpf.PID,
+ 		return info
+ 	}
+ 
++	return pm.installProcessInfo(pid, meta)
++}
++
++// installProcessInfo registers a new processInfo for pid with the given metadata.
++// Caller must hold pm.mu for writing.
++func (pm *ProcessManager) installProcessInfo(pid libpf.PID, meta process.Meta) *processInfo {
+ 	if err := pm.ebpf.UpdatePidPageMappingInfo(pid, dummyPrefix, 0, 0); err != nil {
+ 		return nil
+ 	}
+ 
+ 	pm.pidPageToMappingInfoSize++
+-	info = &processInfo{
++	info := &processInfo{
+ 		meta:     meta,
+ 		libcInfo: nil,
+ 	}
+@@ -488,12 +494,6 @@ func (pm *ProcessManager) processPIDExit(pid libpf.PID) {
  	exitKTime := times.GetKTime()
  	log.Debugf("- PID: %v", pid)
  
@@ -181,7 +670,7 @@ index 756d000d..58541b4d 100644
  	defer pm.ebpf.RemoveReportedPID(pid)
  	pm.mu.Lock()
  	defer pm.mu.Unlock()
-@@ -520,18 +514,23 @@ func (pm *ProcessManager) processPIDExit(pid libpf.PID) {
+@@ -513,18 +513,23 @@ func (pm *ProcessManager) processPIDExit(pid libpf.PID) {
  		return
  	}
  
@@ -210,43 +699,76 @@ index 756d000d..58541b4d 100644
  
  	for a := range pm.attachedProbes[pid] {
  		a.Detach(pid)
-@@ -599,23 +598,26 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+@@ -592,40 +597,69 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
  	pid := pr.PID()
  	log.Debugf("= PID: %v", pid)
  
-+	exe, _ := pr.GetExe()
-+
- 	// Abort early if the process is waiting for exit cleanup
- 	pm.mu.Lock()
+-	// Abort early if the process is waiting for exit cleanup
+-	pm.mu.Lock()
 -	_, ok := pm.exitEvents[pid]
 -	pm.mu.Unlock()
--
++	// An exec between reading the executable and the mappings makes the read
++	// inconsistent, so it is discarded and the synchronization starts over.
++	for range maxExecRestarts {
++		if pm.synchronizeProcess(pr) {
++			return
++		}
++		log.Debugf("PID %v executable changed during synchronization, restarting", pid)
++	}
++	// Keep reporting enabled so a later notification synchronizes again.
++	pm.ebpf.RemoveReportedPID(pid)
++}
+ 
 -	if ok {
-+	if _, exiting := pm.exitEvents[pid]; exiting {
-+		pm.mu.Unlock()
- 		log.Debugf("PID %v waiting for cleanup, aborting SynchronizeProcess", pid)
- 		pm.ebpf.RemoveReportedPID(pid)
+-		log.Debugf("PID %v waiting for cleanup, aborting SynchronizeProcess", pid)
+-		pm.ebpf.RemoveReportedPID(pid)
++// maxExecRestarts bounds how often SynchronizeProcess starts over because the
++// process executed another binary while its mappings were read.
++const maxExecRestarts = 3
++
++var errExecDetected = errors.New("exec detected")
++
++// replaceProcessImage handles an exec as exit plus PID reuse: it detaches the old
++// image and registers a processInfo for the new one in a single critical section,
++// so traces never observe the PID without process metadata.
++func (pm *ProcessManager) replaceProcessImage(pid libpf.PID, old *processInfo,
++	meta process.Meta) {
++	pm.mu.Lock()
++	defer pm.mu.Unlock()
++	if pm.pidToProcessInfo[pid] != old {
++		// Another synchronization already replaced or removed the image.
  		return
  	}
++	pm.removeProcessImage(pid, old)
++	delete(pm.pidToProcessInfo, pid)
++	pm.installProcessInfo(pid, meta)
++}
  
 -	// Get current executable name
 -	exe, exeErr := pr.GetExe()
 -	if exeErr != nil && !os.IsNotExist(exeErr) { //nolint:staticcheck
 -		// The /proc/PID/exe returns "not exists" error also in
 -		// the case of main thread exit. Ignore it.
-+	// A changed executable path signals exec. Detach the old image before
-+	// processing mappings that can write to the same per-PID BPF entries.
-+	// Exec of the same path is invisible without an exec event.
-+	if old := pm.pidToProcessInfo[pid]; old != nil && old.executable != libpf.NullString &&
-+		exe != libpf.NullString && old.executable != exe {
-+		pm.removeProcessImage(pid, old)
-+		delete(pm.pidToProcessInfo, pid)
++// synchronizeProcess performs one synchronization pass. It returns false when
++// an exec occurred while the mappings were read; the caller starts over.
++func (pm *ProcessManager) synchronizeProcess(pr process.Process) bool {
++	pid := pr.PID()
++	exe, _ := pr.GetExe()
++
++	// Abort early if the process is waiting for exit cleanup
++	pm.mu.RLock()
++	_, exiting := pm.exitEvents[pid]
++	pm.mu.RUnlock()
++	if exiting {
++		log.Debugf("PID %v waiting for cleanup, aborting SynchronizeProcess", pid)
++		pm.ebpf.RemoveReportedPID(pid)
++		return true
  	}
-+	pm.mu.Unlock()
  
  	info := pm.getOrCreateProcessInfo(pid, pr)
  	if info == nil {
-@@ -623,16 +625,15 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+-		return
++		return true
  	}
  
  	pm.mu.Lock()
@@ -254,9 +776,7 @@ index 756d000d..58541b4d 100644
 -	// here and leaves env vars and the process context unrefreshed. Detecting
 -	// it needs a sched_process_exec tracepoint.
  	updateProcessMeta := exe != libpf.NullString && exe != info.meta.Executable
-+	if exe != libpf.NullString {
-+		info.executable = exe
-+	}
++	storedAuxvHash := info.auxvHash
  
  	// Get existing info
  	internalEnvVars := info.meta.InternalEnvVariables
@@ -266,8 +786,151 @@ index 756d000d..58541b4d 100644
  	oldProcessContext := info.processContext
  	if updateProcessMeta {
  		oldProcessContext = processcontext.Info{}
+@@ -661,6 +695,10 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+ 	// are available for the merge. 0 means absent.
+ 	var contextMappingAddr uint64
+ 
++	// execChecked tracks the primary exec check before the first new mapping.
++	execChecked, execDetected := false, false
++	var passAuxvHash uint64
++
+ 	// This callback processes each memory mapping, keeping only executable
+ 	// file-backed mappings and executable/prctl-named anonymous or DLL mappings
+ 	// needed by interpreters. Prctl-named mappings remain relevant when
+@@ -695,6 +733,20 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+ 				}
+ 			}
+ 			newMapping := false
++			if !fm.Valid() && !execChecked {
++				// Check exec once after maps is opened to detect whether the mappings
++				// correspond to what is stored. If they do not, abort: if the same
++				// interpreter is attached at a new location while the previous one is
++				// still attached, the cleanup does not work.
++				execChecked = true
++				if auxvHash, auxvErr := pr.GetAuxvHash(); auxvErr == nil && auxvHash != 0 {
++					if storedAuxvHash != 0 && auxvHash != storedAuxvHash {
++						execDetected = true
++						return false
++					}
++					passAuxvHash = auxvHash
++				}
++			}
+ 			if !fm.Valid() {
+ 				// Only intern m.Path when the mapping is new and will be retained;
+ 				// unchanged mappings reuse oldm.FrameMapping without storing m.Path,
+@@ -731,10 +783,23 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+ 	elapsed := time.Since(start)
+ 	pm.mappingStats.numProcParseErrors.Add(numParseErrors)
+ 
++	refAuxvHash := passAuxvHash
++	if refAuxvHash == 0 {
++		refAuxvHash = storedAuxvHash
++	}
++	if execDetected {
++		err = errExecDetected
++	} else if err == nil && len(mpAdd)+len(mpRemove) > 0 && refAuxvHash != 0 {
++		if auxvHash, auxvErr := pr.GetAuxvHash(); auxvErr == nil && auxvHash != 0 &&
++			auxvHash != refAuxvHash {
++			err = errExecDetected
++		}
++	}
++
+ 	if errors.Is(err, process.ErrCallbackStopped) {
+-		// Defensive: the current callback does not stop early, but the
+-		// IterateMappings contract allows it. Treat as non-fatal and
+-		// continue with whatever mappings were collected so far.
++		// Defensive: the callback stops early only for an exec, handled
++		// above, but the IterateMappings contract allows it. Treat as
++		// non-fatal and continue with whatever mappings were collected so far.
+ 		err = nil
+ 	}
+ 
+@@ -754,27 +819,30 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+ 			pm.eim.DecRef(host.FileIDFromLibpf(m.FrameMapping.Value().File.Value().FileID))
+ 		}
+ 		switch {
++		case errors.Is(err, errExecDetected):
++			pm.replaceProcessImage(pid, info, pr.GetProcessMeta(pm.metaEnrichers))
++			return false
+ 		case os.IsPermission(err):
+ 			// Ignore the synchronization completely in case of permission
+ 			// error. This implies the process is still alive, but we cannot
+ 			// inspect it. Exiting here keeps the PID in the eBPF maps so
+ 			// we avoid a notification flood to resynchronize.
+ 			pm.mappingStats.errProcPerm.Add(1)
+-			return
++			return true
+ 		case errors.Is(err, process.ErrNoMappings):
+ 			// When no mappings can be extracted but the process is still alive,
+ 			// do not trigger a process exit to avoid unloading process metadata.
+ 			// As it's likely that a future iteration can extract mappings from a
+ 			// different thread in the process, notify eBPF to enable further notifications.
+ 			pm.ebpf.RemoveReportedPID(pid)
+-			return
++			return true
+ 		case os.IsNotExist(err):
+ 			// Since listing /proc and opening files in there later is inherently racy,
+ 			// we expect to lose the race sometimes and thus expect to hit os.IsNotExist.
+ 			pm.mappingStats.errProcNotExist.Add(1)
+ 			log.Debugf("removing pid due to mappings read error: %v", err)
+ 			pm.processPIDExit(pid)
+-			return
++			return true
+ 		default:
+ 			if e, ok := err.(*os.PathError); ok && e.Err == syscall.ESRCH {
+ 				// If the process exits while reading its /proc/$PID/maps, the kernel will
+@@ -783,7 +851,7 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+ 			}
+ 			log.Debugf("removing pid due to mappings read error: %v", err)
+ 			pm.processPIDExit(pid)
+-			return
++			return true
+ 		}
+ 	}
+ 
+@@ -836,6 +904,9 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+ 			info.meta = meta
+ 		}
+ 		info.processContext = newProcessContextInfo
++		if storedAuxvHash == 0 && passAuxvHash != 0 {
++			info.auxvHash = passAuxvHash
++		}
+ 	}
+ 	interpreters = info.attachedInterpreters()
+ 	pm.mu.Unlock()
+@@ -873,6 +944,7 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+ 		// Also see: Unified PID Events design doc
+ 		pm.ebpf.RemoveReportedPID(pid)
+ 	}
++	return true
+ }
+ 
+ // CleanupPIDs executes a periodic synchronization of pidToProcessInfo table with system processes.
+diff --git a/processmanager/processinfo_test.go b/processmanager/processinfo_test.go
+index 5ac4ed52..3355f703 100644
+--- a/processmanager/processinfo_test.go
++++ b/processmanager/processinfo_test.go
+@@ -146,6 +146,7 @@ func (h *testEbpfHandler) SupportsLPMTrieBatchOperations() bool {
+ type testProcess struct {
+ 	pid      libpf.PID
+ 	exe      libpf.String
++	auxvHash uint64
+ 	mappings []process.RawMapping
+ }
+ 
+@@ -169,6 +170,10 @@ func (tp *testProcess) GetExe() (libpf.String, error) {
+ 	return tp.exe, nil
+ }
+ 
++func (tp *testProcess) GetAuxvHash() (uint64, error) {
++	return tp.auxvHash, nil
++}
++
+ func (tp *testProcess) IterateMappings(callback func(process.RawMapping) bool) (uint32, error) {
+ 	for _, m := range tp.mappings {
+ 		if !callback(m) {
 diff --git a/processmanager/types.go b/processmanager/types.go
-index 5a0ec3fa..841db495 100644
+index 4888266c..4f71457c 100644
 --- a/processmanager/types.go
 +++ b/processmanager/types.go
 @@ -135,7 +135,7 @@ type ProcessManager struct {
@@ -283,8 +946,11 @@ index 5a0ec3fa..841db495 100644
  // processInfo contains information about the executable mappings,
  // Thread Specific Data and attached interpreters of a process.
  type processInfo struct {
-+	// executable is the last observed executable path before metadata enrichment.
-+	executable libpf.String
++	// auxvHash is the hash of /proc/PID/auxv for the current image; 0 means unknown.
++	auxvHash uint64
  	// process metadata, updated on executable changes
  	meta process.Meta
  	// processContext is the resolved OTel process-context snapshot.
+-- 
+2.53.0
+
