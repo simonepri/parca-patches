@@ -15,15 +15,15 @@ Leave a process out of the candidates while this agent doesn't own its
 region, through the procctl client's Owned. It takes turns again once
 this agent owns the region.
 ---
- parcagpu/control/scheduler.go      |  27 +++++--
- parcagpu/control/scheduler_test.go | 113 ++++++++++++++++++++++++++++-
- 2 files changed, 134 insertions(+), 6 deletions(-)
+ parcagpu/control/scheduler.go      |  43 +++++++--
+ parcagpu/control/scheduler_test.go | 173 ++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 210 insertions(+), 6 deletions(-)
 
 diff --git a/parcagpu/control/scheduler.go b/parcagpu/control/scheduler.go
-index 6001675..b2f7b75 100644
+index 60016750..65c91692 100644
 --- a/parcagpu/control/scheduler.go
 +++ b/parcagpu/control/scheduler.go
-@@ -133,6 +133,10 @@ func (c *schedConfig) label(i int) string {
+@@ -133,6 +133,13 @@ func (c *schedConfig) label(i int) string {
  // target receives configuration; a *procctl.Client.
  type target interface {
  	Write(payload []byte) (uint64, error)
@@ -31,10 +31,32 @@ index 6001675..b2f7b75 100644
 +	// its writes take effect. Another agent (a second instance on the node,
 +	// say) may own it.
 +	Owned() bool
++	// Done is closed when the process exits. The region is unmapped right
++	// after, so the scheduler must stop using the target before calling it.
++	Done() <-chan struct{}
  }
  
  // schedProc is one process as the scheduler sees it.
-@@ -258,7 +262,11 @@ func sampling(p *schedProc, mask uint32) bool {
+@@ -227,6 +234,18 @@ func (s *scheduler) update(pid int, t target, schema uint32, st ctlState, applie
+ // remove forgets an exited process.
+ func (s *scheduler) remove(pid int) { delete(s.procs, pid) }
+ 
++// dropExited removes processes that exited but whose detach event has not
++// been handled yet (or was dropped), since their regions may be unmapped.
++func (s *scheduler) dropExited() {
++	for pid, p := range s.procs {
++		select {
++		case <-p.t.Done():
++			delete(s.procs, pid)
++		default:
++		}
++	}
++}
++
+ // uuidKey formats a device UUID the way nvidia-smi does.
+ func uuidKey(u [16]uint8) string {
+ 	return fmt.Sprintf("GPU-%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+@@ -258,7 +277,11 @@ func sampling(p *schedProc, mask uint32) bool {
  func (s *scheduler) candidates(now time.Time) map[string][]int {
  	out := map[string][]int{}
  	for pid, p := range s.procs {
@@ -47,7 +69,15 @@ index 6001675..b2f7b75 100644
  			continue
  		}
  		for i := range p.state.Devices[:p.state.Num_devices] {
-@@ -312,8 +320,10 @@ func (s *scheduler) tick(now time.Time) {
+@@ -290,6 +313,7 @@ func next(cands []int, last int) int {
+ // tick advances every turn and writes each process's configuration where it
+ // changed. Call it periodically, after updating the processes' states.
+ func (s *scheduler) tick(now time.Time) {
++	s.dropExited()
+ 	s.match()
+ 	cands := s.candidates(now)
+ 	for key := range cands {
+@@ -312,8 +336,10 @@ func (s *scheduler) tick(now time.Time) {
  
  func (s *scheduler) advance(key string, t *turnState, cands []int, now time.Time) {
  	if t.pid != 0 && !slices.Contains(cands, t.pid) {
@@ -60,7 +90,7 @@ index 6001675..b2f7b75 100644
  			t.last, t.pid, t.releasing = t.pid, 0, false
  		} else if !t.releasing {
  			// Idle: take the GPU back, as at the end of a turn.
-@@ -335,8 +345,9 @@ func (s *scheduler) advance(key string, t *turnState, cands []int, now time.Time
+@@ -335,8 +361,9 @@ func (s *scheduler) advance(key string, t *turnState, cands []int, now time.Time
  	}
  	if t.pid == 0 && len(cands) > 0 {
  		// Whoever still samples here (a previous agent's holder, say) keeps
@@ -72,7 +102,7 @@ index 6001675..b2f7b75 100644
  		pid := next(cands, t.last)
  		for c, p := range s.procs {
  			if !sampling(p, s.slots(p, key)) {
-@@ -394,6 +405,12 @@ func (s *scheduler) write() {
+@@ -394,6 +421,12 @@ func (s *scheduler) write() {
  		}
  	}
  	for pid, p := range s.procs {
@@ -86,7 +116,7 @@ index 6001675..b2f7b75 100644
  			Pc_sampling_devices:   masks[pid],
  			Pc_sampling_factor:    p.settings.factor,
 diff --git a/parcagpu/control/scheduler_test.go b/parcagpu/control/scheduler_test.go
-index 33007c9..554ead7 100644
+index 33007c93..87519ddc 100644
 --- a/parcagpu/control/scheduler_test.go
 +++ b/parcagpu/control/scheduler_test.go
 @@ -16,6 +16,7 @@ package control
@@ -97,15 +127,43 @@ index 33007c9..554ead7 100644
  	"io"
  	"log/slog"
  	"slices"
-@@ -40,11 +41,17 @@ type fakeProc struct {
+@@ -40,11 +41,45 @@ type fakeProc struct {
  	gen, applied uint64
  	cfg          ctlConfig
  	writes       int
 +	foreign      bool // another agent owns the region: writes fail
++	done         chan struct{}
++}
++
++func (f *fakeProc) Owned() bool {
++	if f.exited() {
++		panic("Owned called on an exited process whose region is unmapped")
++	}
++	return !f.foreign
++}
++
++func (f *fakeProc) Done() <-chan struct{} {
++	if f.done == nil {
++		f.done = make(chan struct{})
++	}
++	return f.done
++}
++
++// exit marks the process exited, as the registry does before unmapping it.
++func (f *fakeProc) exit() {
++	f.Done()
++	close(f.done)
++}
++
++func (f *fakeProc) exited() bool {
++	select {
++	case <-f.Done():
++		return true
++	default:
++		return false
++	}
  }
  
-+func (f *fakeProc) Owned() bool { return !f.foreign }
-+
  func (f *fakeProc) Write(b []byte) (uint64, error) {
 -	f.gen += 2
  	f.writes++
@@ -116,7 +174,17 @@ index 33007c9..554ead7 100644
  	if !f.stuck {
  		_ = binary.Read(bytes.NewReader(b), binary.LittleEndian, &f.cfg)
  		f.applied = f.gen
-@@ -525,3 +532,107 @@ func TestV3KnobsBySchema(t *testing.T) {
+@@ -106,6 +141,9 @@ func (h *harness) step(d time.Duration) {
+ 	h.t.Helper()
+ 	h.now = h.now.Add(d)
+ 	for _, f := range h.procs {
++		if f.exited() {
++			continue // its state can no longer be read
++		}
+ 		var active time.Time
+ 		if !f.idle {
+ 			active = h.now
+@@ -525,3 +563,136 @@ func TestV3KnobsBySchema(t *testing.T) {
  		t.Errorf("schema 2: %+v", c)
  	}
  }
@@ -176,6 +244,35 @@ index 33007c9..554ead7 100644
 +	}
 +	if got := testutil.ToFloat64(h.s.timeouts); got != 0 {
 +		t.Errorf("hand-over timeouts %v, want 0", got)
++	}
++}
++
++// A holder that exits is dropped on the next tick even if its detach event
++// has not arrived, without touching its unmapped region, and the turn passes.
++func TestExitedHolderDroppedBeforeDetach(t *testing.T) {
++	a, b := proc(10, "A"), proc(20, "A")
++	h := newHarness(t, ScopeGPU, a, b)
++	for i := 0; i < 8 && h.sampler("A") == 0; i++ {
++		h.step(250 * time.Millisecond)
++	}
++	holder := h.sampler("A")
++	if holder == 0 {
++		t.Fatal("no process took a turn")
++	}
++	gone, other := a, b
++	if holder == 20 {
++		gone, other = b, a
++	}
++	gone.exit()
++	gone.cfg.Pc_sampling_devices = 0
++	for i := 0; i < 8; i++ {
++		h.step(250 * time.Millisecond)
++	}
++	if !other.on("A") {
++		t.Errorf("process %d did not get the turn after %d exited", other.pid, gone.pid)
++	}
++	if _, ok := h.s.procs[gone.pid]; ok {
++		t.Errorf("exited process %d still tracked", gone.pid)
 +	}
 +}
 +
