@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <3505087+simonepri@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:07:03 +0000
+Subject: [PATCH] gpu: add GetAuxvHash to cubinProcess
+
+Upstream open-telemetry/opentelemetry-ebpf-profiler#2240 adds GetAuxvHash to process.Process to detect exec. cubinProcess implements that interface, so it stops compiling once that change is merged in.
+
+Return 0 (unknown): a cubin has no auxiliary vector.
+---
+ interpreter/gpu/cubin.go | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/interpreter/gpu/cubin.go b/interpreter/gpu/cubin.go
+index 1aa390f3..aaacb4c9 100644
+--- a/interpreter/gpu/cubin.go
++++ b/interpreter/gpu/cubin.go
+@@ -303,6 +303,10 @@ func (p *cubinProcess) GetProcessMeta([]process.MetaEnricher) process.Meta {
+ 	return process.Meta{}
+ }
+ func (p *cubinProcess) GetExe() (libpf.String, error) { return libpf.NullString, nil }
++
++// GetAuxvHash returns 0: a cubin has no auxiliary vector, so exec detection
++// based on it does not apply.
++func (p *cubinProcess) GetAuxvHash() (uint64, error) { return 0, nil }
+ func (p *cubinProcess) IterateMappings(_ func(m process.RawMapping) bool) (uint32, error) {
+ 	return 0, nil
+ }
+-- 
+2.53.0
+
