@@ -16,7 +16,7 @@
 
 ## Principles
 
-- **Carry only patches that have an upstream pull request**: every patch is the diff of an open pull request against `parca-dev/parca` or `parca-dev/parca-agent`, exported with `git format-patch` and otherwise unchanged; open the upstream pull request first, then add the patch. A component with no other patches may instead pin the pull request's head commit.
+- **Carry only patches that have an upstream pull request**: every patch is the diff of an open pull request against `parca-dev/parca`, `parca-dev/parca-agent`, `parca-dev/parcagpu`, or a Go dependency parca-agent pins (such as `parca-dev/procctl`), exported with `git format-patch` and otherwise unchanged; open the upstream pull request first, then add the patch. A component with no other patches may instead pin the pull request's head commit.
 - **Delete a patch once upstream ships it**: when Renovate bumps `PARCA_UPSTREAM` to a release, or `PARCA_AGENT_UPSTREAM` or `PARCAGPU_UPSTREAM` to a `main` commit, that contains a patch, delete that patch in the same change.
 - **Structure patches as atomic, independent units**: each patch fixes one problem and applies cleanly on the pinned upstream, alone and in sequence.
 - **Order bug fixes strictly before features**: patches are numbered so that `000X-fix-...` precede `000X-feat-...`.

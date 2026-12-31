@@ -6,7 +6,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libbpf-dev linux-libc-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-# Copies the whole tree first: go.mod may replace ebpf-profiler with the patched copy in ebpf-profiler/.
+# Copies the whole tree first: go.mod may replace dependencies with patched copies in the tree.
 COPY . .
 RUN go mod download
 RUN make probes-bpf
