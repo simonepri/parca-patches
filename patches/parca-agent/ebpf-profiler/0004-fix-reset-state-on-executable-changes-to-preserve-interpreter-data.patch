@@ -11,12 +11,12 @@ Detect the exec from a hash of /proc/PID/auxv, checked before the first new mapp
  process/process.go                 |  21 ++
  process/process_test.go            |  28 +++
  process/types.go                   |   3 +
- processmanager/exec_test.go        | 457 +++++++++++++++++++++++++++++++++++++
+ processmanager/exec_test.go        | 481 +++++++++++++++++++++++++++++++++++++
  processmanager/probeattacher.go    |   7 +-
- processmanager/processinfo.go      | 144 +++++++++---
+ processmanager/processinfo.go      | 150 +++++++++---
  processmanager/processinfo_test.go |   5 +
  processmanager/types.go            |   4 +-
- 9 files changed, 636 insertions(+), 41 deletions(-)
+ 9 files changed, 664 insertions(+), 43 deletions(-)
 
 diff --git a/process/coredump.go b/process/coredump.go
 index 5e0cce3e..0bd385e5 100644
@@ -142,10 +142,10 @@ index 4e884bd5..2771d309 100644
  	// an internal buffer that is recycled after the iteration completes;
 diff --git a/processmanager/exec_test.go b/processmanager/exec_test.go
 new file mode 100644
-index 00000000..63158a0c
+index 00000000..83d3e674
 --- /dev/null
 +++ b/processmanager/exec_test.go
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,481 @@
 +// Copyright The OpenTelemetry Authors
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -603,6 +603,30 @@ index 00000000..63158a0c
 +	require.NoError(t, os.WriteFile(path, buf[:], 0o600))
 +	return path
 +}
++
++// An exec detected after the process exited must not undo the exit cleanup:
++// processPIDExit already removed the image and processedUntil drops it.
++func TestReplaceProcessImageSkipsExitingProcess(t *testing.T) {
++	pm, maps, _, exe := newExecTestManager(t, nil)
++
++	const pid libpf.PID = 123
++	pm.SynchronizeProcess(execTestProcess(pid, "/bin/first", 1, exe))
++	pm.mu.RLock()
++	info := pm.pidToProcessInfo[pid]
++	pm.mu.RUnlock()
++	require.NotNil(t, info)
++
++	pm.processPIDExit(pid)
++	pm.replaceProcessImage(pid, info, process.Meta{})
++
++	pm.mu.RLock()
++	require.Same(t, info, pm.pidToProcessInfo[pid], "the exiting image was replaced")
++	pm.mu.RUnlock()
++
++	pm.processedUntil(times.GetKTime())
++	require.Empty(t, maps.entries)
++	require.Zero(t, maps.missingDeletes)
++}
 diff --git a/processmanager/probeattacher.go b/processmanager/probeattacher.go
 index a015a8d2..e8ee6e5e 100644
 --- a/processmanager/probeattacher.go
@@ -634,7 +658,7 @@ index a015a8d2..e8ee6e5e 100644
  	pm.mu.Lock()
  	defer pm.mu.Unlock()
 diff --git a/processmanager/processinfo.go b/processmanager/processinfo.go
-index 65056205..8905b332 100644
+index 65056205..e74268e4 100644
 --- a/processmanager/processinfo.go
 +++ b/processmanager/processinfo.go
 @@ -137,12 +137,18 @@ func (pm *ProcessManager) getOrCreateProcessInfo(pid libpf.PID,
@@ -699,7 +723,7 @@ index 65056205..8905b332 100644
  
  	for a := range pm.attachedProbes[pid] {
  		a.Detach(pid)
-@@ -592,40 +597,69 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+@@ -592,40 +597,70 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
  	pid := pr.PID()
  	log.Debugf("= PID: %v", pid)
  
@@ -735,8 +759,9 @@ index 65056205..8905b332 100644
 +	meta process.Meta) {
 +	pm.mu.Lock()
 +	defer pm.mu.Unlock()
-+	if pm.pidToProcessInfo[pid] != old {
-+		// Another synchronization already replaced or removed the image.
++	if _, exiting := pm.exitEvents[pid]; exiting || pm.pidToProcessInfo[pid] != old {
++		// The process exited, and processPIDExit already removed the image, or
++		// another synchronization replaced it.
  		return
  	}
 +	pm.removeProcessImage(pid, old)
@@ -786,7 +811,7 @@ index 65056205..8905b332 100644
  	oldProcessContext := info.processContext
  	if updateProcessMeta {
  		oldProcessContext = processcontext.Info{}
-@@ -661,6 +695,10 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+@@ -661,6 +696,10 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
  	// are available for the merge. 0 means absent.
  	var contextMappingAddr uint64
  
@@ -797,7 +822,7 @@ index 65056205..8905b332 100644
  	// This callback processes each memory mapping, keeping only executable
  	// file-backed mappings and executable/prctl-named anonymous or DLL mappings
  	// needed by interpreters. Prctl-named mappings remain relevant when
-@@ -695,6 +733,20 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+@@ -695,6 +734,20 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
  				}
  			}
  			newMapping := false
@@ -818,7 +843,7 @@ index 65056205..8905b332 100644
  			if !fm.Valid() {
  				// Only intern m.Path when the mapping is new and will be retained;
  				// unchanged mappings reuse oldm.FrameMapping without storing m.Path,
-@@ -731,10 +783,23 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+@@ -731,15 +784,29 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
  	elapsed := time.Since(start)
  	pm.mappingStats.numProcParseErrors.Add(numParseErrors)
  
@@ -845,7 +870,15 @@ index 65056205..8905b332 100644
  		err = nil
  	}
  
-@@ -754,27 +819,30 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+-	// The error paths below keep the interpreters attached in the callback.
+-	if collectAnonymousMappings != previousAnonymousMappingsWanted {
++	// The error paths below keep the interpreters attached in the callback,
++	// except an exec, which detaches them right away.
++	if !errors.Is(err, errExecDetected) && collectAnonymousMappings != previousAnonymousMappingsWanted {
+ 		if err := pm.updatePIDAnonymousMappingInterest(pid, collectAnonymousMappings); err != nil {
+ 			log.Debugf("Failed to update anonymous mapping interest for PID %d: %v", pid, err)
+ 		} else {
+@@ -754,27 +821,30 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
  			pm.eim.DecRef(host.FileIDFromLibpf(m.FrameMapping.Value().File.Value().FileID))
  		}
  		switch {
@@ -879,7 +912,7 @@ index 65056205..8905b332 100644
  		default:
  			if e, ok := err.(*os.PathError); ok && e.Err == syscall.ESRCH {
  				// If the process exits while reading its /proc/$PID/maps, the kernel will
-@@ -783,7 +851,7 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+@@ -783,7 +853,7 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
  			}
  			log.Debugf("removing pid due to mappings read error: %v", err)
  			pm.processPIDExit(pid)
@@ -888,7 +921,7 @@ index 65056205..8905b332 100644
  		}
  	}
  
-@@ -836,6 +904,9 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+@@ -836,6 +906,9 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
  			info.meta = meta
  		}
  		info.processContext = newProcessContextInfo
@@ -898,7 +931,7 @@ index 65056205..8905b332 100644
  	}
  	interpreters = info.attachedInterpreters()
  	pm.mu.Unlock()
-@@ -873,6 +944,7 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
+@@ -873,6 +946,7 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
  		// Also see: Unified PID Events design doc
  		pm.ebpf.RemoveReportedPID(pid)
  	}
