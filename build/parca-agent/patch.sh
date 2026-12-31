@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Clone the pinned upstream parca-agent main commit into third_party/parca-agent, apply patches/parca-agent, and patch its ebpf-profiler dependency with patches/parca-agent/ebpf-profiler.
+# Clone the pinned upstream parca-agent main commit into third_party/parca-agent, apply patches/parca-agent, and patch its Go dependencies with patches/parca-agent/<dependency>.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 UPSTREAM="${PARCA_AGENT_UPSTREAM:?PARCA_AGENT_UPSTREAM is not set; run through mise}"
 TARGET="$ROOT/third_party/parca-agent"
 PATCH_DIR="$ROOT/patches/parca-agent"
-PROFILER_MODULE="go.opentelemetry.io/ebpf-profiler"
+# Go modules parca-agent builds that can carry patches: patches/parca-agent/<dir> patches <module>.
+DEPENDENCIES=(
+  "ebpf-profiler=go.opentelemetry.io/ebpf-profiler"
+  "procctl=github.com/parca-dev/procctl"
+)
 
 if [ ! -d "$TARGET/.git" ]; then
   mkdir -p "$ROOT/third_party"
@@ -20,10 +24,14 @@ cd "$TARGET"
 stamp=".git/applied-patches"
 shopt -s nullglob
 patches=("$PATCH_DIR"/*.patch)
-profiler_patches=("$PATCH_DIR"/ebpf-profiler/*.patch)
+dependency_patches=()
+for dep in "${DEPENDENCIES[@]}"; do
+  dependency_patches+=("$PATCH_DIR/${dep%%=*}"/*.patch)
+done
 shopt -u nullglob
 
-want=$( (printf "%s\n" "$UPSTREAM"; if [ $((${#patches[@]} + ${#profiler_patches[@]})) -gt 0 ]; then cat ${patches[@]+"${patches[@]}"} ${profiler_patches[@]+"${profiler_patches[@]}"}; fi) | git hash-object --stdin)
+all_patches=(${patches[@]+"${patches[@]}"} ${dependency_patches[@]+"${dependency_patches[@]}"})
+want=$( (printf "%s\n" "$UPSTREAM"; if [ ${#all_patches[@]} -gt 0 ]; then cat "${all_patches[@]}"; fi) | git hash-object --stdin)
 
 if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then
   echo "Patches already applied to third_party/parca-agent"
@@ -40,21 +48,25 @@ for p in ${patches[@]+"${patches[@]}"}; do
   git apply --whitespace=nowarn "$p"
 done
 
-# parca-agent builds the ebpf-profiler module that its go.mod replace directive pins. Copy that
-# module from the Go module cache, which verifies it against go.sum, into ebpf-profiler/, patch the
-# copy, and point the replace directive at it.
-if [ ${#profiler_patches[@]} -gt 0 ]; then
-  pinned=$(go mod edit -json | jq -er --arg m "$PROFILER_MODULE" \
-    '.Replace[] | select(.Old.Path == $m) | "\(.New.Path)@\(.New.Version)"')
-  echo "Copying $pinned into ebpf-profiler..."
-  cp -R "$(go mod download -json "$pinned" | jq -er .Dir)" ebpf-profiler
-  chmod -R u+w ebpf-profiler
-  for p in "${profiler_patches[@]}"; do
-    echo "Applying ebpf-profiler patch $(basename "$p")..."
-    git apply --directory=ebpf-profiler --whitespace=nowarn "$p"
+# For each dependency with patches, copy the module version parca-agent's go.mod pins (after any
+# replace directive) from the Go module cache, which verifies it against go.sum, into <dir>/, patch
+# the copy, and point a replace directive at it.
+shopt -s nullglob
+for dep in "${DEPENDENCIES[@]}"; do
+  dir="${dep%%=*}" module="${dep#*=}"
+  dep_patches=("$PATCH_DIR/$dir"/*.patch)
+  [ ${#dep_patches[@]} -gt 0 ] || continue
+  pinned=$(go list -m -f '{{if .Replace}}{{.Replace.Path}}@{{.Replace.Version}}{{else}}{{.Path}}@{{.Version}}{{end}}' "$module")
+  echo "Copying $pinned into $dir..."
+  cp -R "$(go mod download -json "$pinned" | jq -er .Dir)" "$dir"
+  chmod -R u+w "$dir"
+  for p in "${dep_patches[@]}"; do
+    echo "Applying $dir patch $(basename "$p")..."
+    git apply --directory="$dir" --whitespace=nowarn "$p"
   done
-  go mod edit -replace "$PROFILER_MODULE=./ebpf-profiler"
-fi
+  go mod edit -replace "$module=./$dir"
+done
+shopt -u nullglob
 
 echo "$want" > "$stamp"
 echo "parca-agent patches successfully applied."

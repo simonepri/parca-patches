@@ -95,6 +95,7 @@ depends = ["patch:parca-agent"]
 run = [
   "go test -race ./parcagpu/... ./reporter/... ./flags/...",
   "cd ebpf-profiler && go test -race ./processmanager/... ./interpreter/gpu/...",
+  "cd procctl && go test -race -run TestOwnedAfterClose .",
 ]
 
 [tasks.test]
