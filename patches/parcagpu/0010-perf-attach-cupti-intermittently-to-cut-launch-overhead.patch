@@ -7,38 +7,82 @@ CUPTI launch callbacks and kernel activity keep adding host time until
 cuptiFinalize. Attach CUPTI for a short period, detach it between
 samples, and scale kernel statistics from attached periods. Keep a
 resource-only subscription while detached when PC sampling is possible,
-so the module images it needs are still observed.
+so the module images it needs are still observed. Detach only while the
+GPU is idle, with driver calls held at the gate, so cuptiFinalize never
+waits for a kernel that needs the application to go on.
 
 Upstream: https://github.com/parca-dev/parcagpu/pull/93
-Upstream-head: 32310afb4bcec912ff52cddb7c9130ed33a19eb3
+Upstream-head: 3cef81350942fcf294d08da27af46f9c6ab414e2
 ---
- CMakeLists.txt                 |  18 ++
+ CMakeLists.txt                 |  40 ++++
  README.md                      |   8 +-
- src/attach_cycle.h             |  92 ++++++++
+ src/attach_cycle.h             | 115 +++++++++++
  src/correlation_filter.cpp     |  11 +
  src/correlation_filter.h       |   5 +
- src/cupti.cpp                  | 393 ++++++++++++++++++++++++++++-----
- src/env_config.cpp             |  23 ++
+ src/cupti.cpp                  | 458 +++++++++++++++++++++++++++++++++++------
+ src/env_config.cpp             |  23 +++
+ src/gpu_idle.cpp               | 129 ++++++++++++
+ src/gpu_idle.h                 |  32 +++
  src/graph_launches.cpp         |   7 +
  src/graph_launches.h           |   5 +
  src/kernel_activity.h          |   8 +
+ src/pc_gate.h                  |   7 +-
  src/pc_sampling.cpp            |  14 ++
  src/pc_sampling.h              |   2 +
  test/agentctl/agentctl_test.go |   5 +-
- test/mock_cupti.c              |  28 +++
- test/test-attach-cycle.sh      | 115 ++++++++++
- test/test_attach_cycle.cpp     | 112 ++++++++++
+ test/mock_cuda.c               |  47 +++++
+ test/mock_cupti.c              |  56 ++++-
+ test/test-attach-cycle.sh      | 115 +++++++++++
+ test/test_attach_cycle.cpp     | 132 ++++++++++++
  test/test_cupti_prof.c         |  18 ++
- 17 files changed, 800 insertions(+), 64 deletions(-)
+ test/test_detach_wait.c        | 211 +++++++++++++++++++
+ 22 files changed, 1377 insertions(+), 71 deletions(-)
  create mode 100644 src/attach_cycle.h
+ create mode 100644 src/gpu_idle.cpp
+ create mode 100644 src/gpu_idle.h
  create mode 100755 test/test-attach-cycle.sh
  create mode 100644 test/test_attach_cycle.cpp
+ create mode 100644 test/test_detach_wait.c
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 8cf7c8b..957f08c 100644
+index 8cf7c8b..fa9d3a3 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -384,6 +384,20 @@ if(BUILD_TESTS)
+@@ -132,6 +132,7 @@ add_library(parcagpucupti SHARED
+     src/correlation_filter.cpp
+     src/device_info.cpp
+     src/env_config.cpp
++    src/gpu_idle.cpp
+     src/graph_launches.cpp
+     src/kernel_activity.cpp
+     src/kernel_stats.cpp
+@@ -223,6 +224,25 @@ if(BUILD_TESTS)
+         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+     )
+ 
++    # Detaches due while a kernel waits on the application (test_detach_wait.c).
++    add_executable(test_detach_wait
++        test/test_detach_wait.c
++    )
++    target_include_directories(test_detach_wait PRIVATE
++        ${CUDA_INCLUDE_DIR}
++    )
++    target_link_libraries(test_detach_wait
++        dl
++        pthread
++        -Wl,--no-as-needed
++        cuda_mock
++        cupti_mock
++        -Wl,--as-needed
++    )
++    set_target_properties(test_detach_wait PROPERTIES
++        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
++    )
++
+     # LD_PRELOAD shim counting loader-lock calls from callbacks
+     # (test-loader-lock.sh).
+     add_library(loader_lock_guard SHARED
+@@ -384,6 +404,20 @@ if(BUILD_TESTS)
          RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
      )
  
@@ -59,7 +103,7 @@ index 8cf7c8b..957f08c 100644
      add_executable(test_callback_name
          test/test_callback_name.cpp
          ${PROTON_SOURCES}
-@@ -545,6 +559,8 @@ if(BUILD_TESTS)
+@@ -545,6 +579,8 @@ if(BUILD_TESTS)
          COMMAND ${PARCAGPU_TEST_BIN}/test_correlation_filter_expiry)
      parcagpu_test(graph-map-expiry LABELS unit
          COMMAND ${PARCAGPU_TEST_BIN}/test_graph_map_expiry)
@@ -68,17 +112,19 @@ index 8cf7c8b..957f08c 100644
      parcagpu_test(log-stderr LABELS unit
          COMMAND ${PARCAGPU_TEST_BIN}/test_log_stderr)
      parcagpu_test(nvtx LABELS unit
-@@ -583,6 +599,8 @@ if(BUILD_TESTS)
+@@ -583,6 +619,10 @@ if(BUILD_TESTS)
              --busy)
      parcagpu_test(versioned-cupti LABELS mock TIMEOUT 60
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-versioned-cupti.sh)
 +    parcagpu_test(attach-cycle-mock LABELS mock TIMEOUT 60
 +        COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/test-attach-cycle.sh)
++    parcagpu_test(detach-wait LABELS mock TIMEOUT 60
++        COMMAND ${PARCAGPU_TEST_BIN}/test_detach_wait ${PARCAGPU_TEST_LIB})
      find_program(GO_EXECUTABLE go)
      if(GO_EXECUTABLE)
          add_test(NAME agent-ctl COMMAND ${GO_EXECUTABLE} test -count=1 ./...
 diff --git a/README.md b/README.md
-index 359aa20..c6bcdeb 100644
+index 359aa20..0e90e51 100644
 --- a/README.md
 +++ b/README.md
 @@ -97,10 +97,13 @@ variable or an invalid value is logged as a warning (see [Logging](#logging)).
@@ -90,7 +136,7 @@ index 359aa20..c6bcdeb 100644
  | `PARCAGPU_PC_HW_BUFFER_MB` | unset | CUPTI's PC sampling hardware buffer in MB, up to 4096. Unset, 0 or out of range: CUPTI's 512 MB. On a GB10, forcing any size has made PC sampling return no data. |
  | `PARCAGPU_METADATA_REFRESH_MS` | 30000 | How often cubins, the stall reason map and `gpu_config` are re-emitted. A consumer that attaches while another is attached gets them only then: the USDT semaphore stays at 1. |
  | `PARCAGPU_BLOCKING_THRESHOLD_US` | 10 | Threshold T for `cuda_blocking_call`. Calls blocked at least T are reported with weight = duration, shorter ones with probability duration/T and weight T, so summed weights estimate total blocked time without bias. 0 reports every call. |
-+| `PARCAGPU_ATTACH_MS` | 1000 | Once a process has subscribed to CUPTI with launch callbacks or kernel activity on, CUPTI adds host time to every kernel launch, and most of it stays after they are disabled or the process unsubscribes: only `cuptiFinalize` removes it. A process making a few thousand launches per second can lose 10-20% of its throughput to it. So under agent control parcagpu attaches CUPTI for this long, then detaches it with `cuptiFinalize` for `PARCAGPU_DETACH_MS`, and so on. Launches made while detached cost nothing and are not seen: probes, `kernel_executed` and `cuda_correlation` cover the attached periods, and `kernel_stats` scale up to every launch from the launch rate of the last attached period (`KERNEL_STATS_FLAG_SAMPLED`). CUPTI stays attached once the agent grants PC sampling or the environment asks for it, while the agent sets `PARCAGPU_FEATURE_BLOCKING_CALLS` or `PARCAGPU_FEATURE_ALL_KERNELS`, and without agent control. Correlation IDs start again from 1 at each attach. While detached, a process that can be PC sampled keeps a CUPTI subscription to resource callbacks alone: CUPTI tells only the subscriber of the moment about a module load, and PC sampling needs the cubin of every module. That subscription costs about 1% of a launch-bound process's throughput; `PARCAGPU_PC_SAMPLING=0` drops it, along with PC sampling. |
++| `PARCAGPU_ATTACH_MS` | 1000 | Once a process has subscribed to CUPTI with launch callbacks or kernel activity on, CUPTI adds host time to every kernel launch, and most of it stays after they are disabled or the process unsubscribes: only `cuptiFinalize` removes it. A process making a few thousand launches per second can lose 10-20% of its throughput to it. So under agent control parcagpu attaches CUPTI for this long, then detaches it with `cuptiFinalize` for `PARCAGPU_DETACH_MS`, and so on. It detaches only with the GPU idle and driver calls held back for at most about 20 ms, as `cuptiFinalize` can wait for a kernel that itself waits for the application (an NCCL collective over a network); while the GPU stays busy CUPTI stays attached and the detach is retried, ever further apart. This needs CUDA driver 12.5; older drivers keep CUPTI attached. Launches made while detached cost nothing and are not seen: probes, `kernel_executed` and `cuda_correlation` cover the attached periods, and `kernel_stats` scale up to every launch from the launch rate of the last attached period (`KERNEL_STATS_FLAG_SAMPLED`). CUPTI stays attached once the agent grants PC sampling or the environment asks for it, while the agent sets `PARCAGPU_FEATURE_BLOCKING_CALLS` or `PARCAGPU_FEATURE_ALL_KERNELS`, and without agent control. Correlation IDs start again from 1 at each attach. While detached, a process that can be PC sampled keeps a CUPTI subscription to resource callbacks alone: CUPTI tells only the subscriber of the moment about a module load, and PC sampling needs the cubin of every module. That subscription costs about 1% of a launch-bound process's throughput; `PARCAGPU_PC_SAMPLING=0` drops it, along with PC sampling. |
 +| `PARCAGPU_DETACH_MS` | 19000 | How long CUPTI stays detached between attached periods. 0 keeps it attached. |
  | `PARCAGPU_LOG_LEVEL` | `info` | Lowest level on the `log` probe: `debug`, `info`, `warn` or `error`. |
  | `PARCAGPU_DISABLE` | unset | Set to `1` to keep parcagpu off in this process, leaving CUPTI to another tool such as `torch.profiler` (see [Bundled CUPTI](#bundled-cupti)). Read once, in `cuInit`. `0` or empty leaves parcagpu on. |
@@ -116,19 +162,21 @@ index 359aa20..c6bcdeb 100644
  | `stall_reason_map` | names, count | Stall reason names. Metadata. |
 diff --git a/src/attach_cycle.h b/src/attach_cycle.h
 new file mode 100644
-index 0000000..6804be3
+index 0000000..0fe63b7
 --- /dev/null
 +++ b/src/attach_cycle.h
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,115 @@
 +// Copyright 2026 The Parca Authors
 +// SPDX-License-Identifier: Apache-2.0
 +
-+// Decides when parcagpu detaches CUPTI between attached periods, and
-+// estimates the launches it misses while detached.
++// Decides when parcagpu detaches CUPTI between attached periods, or retries a
++// detach the GPU was too busy for, and estimates the launches it misses.
 +
 +#ifndef PARCAGPU_ATTACH_CYCLE_H_
 +#define PARCAGPU_ATTACH_CYCLE_H_
 +
++#include <algorithm>
++#include <atomic>
 +#include <cstdint>
 +
 +namespace parcagpu {
@@ -148,7 +196,8 @@ index 0000000..6804be3
 +//
 +// Not thread-safe: the release thread owns it, apart from onDetached, which
 +// the launching thread that detaches calls while the release thread waits
-+// for it (cuptiDetached in cupti.cpp stays false until then).
++// for it (cuptiDetached in cupti.cpp stays false until then), and onBusy,
++// which touches only atomics.
 +class AttachCycle {
 +public:
 +  // Launch counts, kernel launches and graph launches apart.
@@ -164,6 +213,7 @@ index 0000000..6804be3
 +    detachNs_ = detachNs;
 +    attachedAt_ = now;
 +    atAttach_ = launches;
++    resetRetry();
 +  }
 +
 +  bool enabled() const { return detachNs_ > 0 && attachNs_ > 0; }
@@ -172,7 +222,18 @@ index 0000000..6804be3
 +
 +  // The attached period is over: detach at the next launch.
 +  bool detachDue(uint64_t now) const {
-+    return enabled() && now - attachedAt_ >= attachNs_;
++    return enabled() && now - attachedAt_ >= attachNs_ &&
++           now >= retryAt_.load(std::memory_order_relaxed);
++  }
++
++  // A detach at now found work unfinished on the GPU: try again after
++  // attachNs, then twice as long each time, up to detachNs.
++  void onBusy(uint64_t now) {
++    const uint64_t last = retryNs_.load(std::memory_order_relaxed);
++    const uint64_t next =
++        last ? std::min(last * 2, std::max(attachNs_, detachNs_)) : attachNs_;
++    retryNs_.store(next, std::memory_order_relaxed);
++    retryAt_.store(now + next, std::memory_order_relaxed);
 +  }
 +
 +  // Detached at now, with these launch counts: the rate to estimate the
@@ -196,14 +257,22 @@ index 0000000..6804be3
 +                          uint64_t(graphPerSec_ * secs + 0.5)};
 +    attachedAt_ = now;
 +    atAttach_ = {launches.eager + unseen.eager, launches.graph + unseen.graph};
++    resetRetry();
 +    return unseen;
 +  }
 +
 +private:
++  void resetRetry() {
++    retryNs_.store(0, std::memory_order_relaxed);
++    retryAt_.store(0, std::memory_order_relaxed);
++  }
++
 +  uint64_t attachNs_ = 0;
 +  uint64_t detachNs_ = 0;
 +  uint64_t attachedAt_ = 0;
 +  uint64_t detachedAt_ = 0;
++  std::atomic<uint64_t> retryNs_{0};
++  std::atomic<uint64_t> retryAt_{0};
 +  Launches atAttach_;
 +  double eagerPerSec_ = 0;
 +  double graphPerSec_ = 0;
@@ -256,7 +325,7 @@ index 995764b..418f899 100644
  private:
    std::unordered_map<uint32_t, GraphCorrelationEntry> map_;
 diff --git a/src/cupti.cpp b/src/cupti.cpp
-index e8c69f3..d23c28a 100644
+index e8c69f3..481251f 100644
 --- a/src/cupti.cpp
 +++ b/src/cupti.cpp
 @@ -9,10 +9,12 @@
@@ -272,7 +341,7 @@ index e8c69f3..d23c28a 100644
  #include <vector>
  
  // USDT probes — must come before any header that might include <sys/sdt.h>,
-@@ -25,6 +27,7 @@
+@@ -25,11 +27,13 @@
  #include "Profiler/Cupti/CuptiCallbacks.h"
  #include "Utility/Singleton.h"
  #include "agent_ctl.h"
@@ -280,7 +349,13 @@ index e8c69f3..d23c28a 100644
  #include "callback_name.h"
  #include "coarse_clock.h"
  #include "correlation_filter.h"
-@@ -169,10 +172,23 @@ static bool setKernelActivity(bool on) {
+ #include "device_info.h"
+ #include "env_config.h"
++#include "gpu_idle.h"
+ #include "graph_launches.h"
+ #include "kernel_activity.h"
+ #include "kernel_stats.h"
+@@ -169,10 +173,23 @@ static bool setKernelActivity(bool on) {
  }
  
  // The switch's inputs on this call.
@@ -305,15 +380,20 @@ index e8c69f3..d23c28a 100644
  }
  
  // Configured probe rates (tokens/sec), read from env once in init_debug; the
-@@ -286,7 +302,6 @@ thread_local int t_callbacksInFlight = 0;
- static std::atomic<bool> g_shuttingDown{false};
+@@ -287,6 +304,12 @@ static std::atomic<bool> g_shuttingDown{false};
  // How long cleanup() waits for those callbacks to return.
  static constexpr uint64_t kCleanupWaitNs = 5'000'000'000ULL;
--
+ 
++// How long a detach holds the application's driver calls back: to get the
++// threads out of the driver, then for the GPU to finish. Both together stay
++// well under gate::kEnterWaitNs, after which a held call goes ahead.
++static constexpr uint64_t kDetachCloseTimeoutNs = 10'000'000ULL;
++static constexpr uint64_t kDetachDrainNs = 10'000'000ULL;
++
  // How long a BeginCapture waits for a state change (a window opening's
  // synchronize waits for the GPU); then it goes ahead.
  static constexpr uint64_t kCaptureWaitNs = 1'000'000'000ULL;
-@@ -811,6 +826,17 @@ void init_debug() {
+@@ -811,6 +834,17 @@ void init_debug() {
          g_kernelActivityGapMs = (uint64_t)ms;
      }
  
@@ -331,19 +411,63 @@ index e8c69f3..d23c28a 100644
      const char *targetRateEnv = getenv("PARCAGPU_PC_SAMPLING_RATE");
      if (targetRateEnv) {
        double r = atof(targetRateEnv);
-@@ -1166,6 +1192,11 @@ public:
+@@ -1112,9 +1146,23 @@ public:
+       return false;
+     }
+ 
+-    // PC sampling asked for by the environment: armed now, before the first
+-    // callback, so that the gate counts every driver call. Under the agent it
+-    // is armed when the agent first grants a device (armPCSampling).
++    // The release thread attaches CUPTI again, so the attach cycle needs
++    // agent control; PC sampling the environment asks for needs CUPTI
++    // attached; and a detach needs to see that the GPU is idle.
++    bool cycle = parcagpu::agentCtlReady() && !pcSampling.envSampling &&
++                 g_attachMs && g_detachMs;
++    if (cycle && !gpu_idle::available()) {
++      PLOG_DEBUG(kLogComponent, "no cuCtxRecordEvent before CUDA 12.5: "
++                                "CUPTI stays attached");
++      cycle = false;
++    }
++
++    // Where CUPTI may be detached, every driver API call passes through the
++    // gate (pc_gate.h), so that it happens with no other thread in the driver.
++    // PC sampling asked for by the environment is armed now too, before the
++    // first callback, so that the gate counts every driver call; under the
++    // agent it is armed when the agent first grants a device (armPCSampling).
++    gated = cycle;
+     if (pcSamplingEnabled) {
+       pcSampling.captureFree = PCTransition::captureFree;
+       pcSampling.reattachCupti = reattachCupti;
+@@ -1123,6 +1171,8 @@ public:
+       armPCSampling();
+       pcReady.store(true, std::memory_order_release);
+     }
++    if (gated)
++      parcagpu::gate::enable();
+     enableCallbacks();
+ 
+     // NVTX goes through our own injection (nvtx_injection.cpp), not CUPTI.
+@@ -1166,6 +1216,8 @@ public:
      if (kernelActivityEnabled)
        setFlushPeriod();
  
-+    // The release thread attaches CUPTI again, so the attach cycle needs
-+    // agent control; PC sampling the environment asks for needs CUPTI
-+    // attached.
-+    if (parcagpu::agentCtlReady() && !pcSampling.envSampling)
++    if (cycle)
 +      startAttachCycle();
      parcagpu::agentCtlStart(applyAgentConfig, releaseTick);
  
      logStartup();
-@@ -1216,6 +1247,21 @@ public:
+@@ -1180,7 +1232,9 @@ public:
+     // launch; runtime launch callbacks as well would double the callbacks,
+     // and CUPTI's cost, on each one.
+     proton::setLaunchCallbacks(subscriber, /*enable=*/true);
+-    // Every driver API call, for the PC sampling gate, once armed.
++    // Every driver API call, for the PC sampling gate, once armed (the attach
++    // cycle enables them when a detach is due, see releaseTick).
++    driverDomainForDetach = false;
+     if (pcArmed.load(std::memory_order_acquire))
+       proton::cupti::enableDomain<true>(1, subscriber,
+                                         CUPTI_CB_DOMAIN_DRIVER_API);
+@@ -1216,6 +1270,21 @@ public:
                                             CUPTI_CB_DOMAIN_RESOURCE,
                                             CUPTI_CBID_RESOURCE_CONTEXT_CREATED);
      }
@@ -365,7 +489,7 @@ index e8c69f3..d23c28a 100644
    }
  
    void cleanup() {
-@@ -1231,6 +1277,9 @@ public:
+@@ -1231,6 +1300,9 @@ public:
      PLOG_DEBUG(kLogComponent, "Cleanup started");
  
      parcagpu::agentCtlShutdown();
@@ -375,16 +499,19 @@ index e8c69f3..d23c28a 100644
  
      // Open no more PC sampling windows, as during a stream capture, let the
      // open ones close, then disable PC sampling. While a window is open,
-@@ -1272,7 +1321,7 @@ public:
+@@ -1272,9 +1344,9 @@ public:
      // context may already be dead, so we don't drain here.
  
      // Disable all callbacks
 -    if (subscriber) {
 +    if (subscriber && !detached) {
        proton::setLaunchCallbacks(subscriber, /*enable=*/false);
-       if (pcArmed.load(std::memory_order_acquire))
+-      if (pcArmed.load(std::memory_order_acquire))
++      if (gated || pcArmed.load(std::memory_order_acquire))
          proton::cupti::enableDomain<false>(0, subscriber,
-@@ -1313,22 +1362,31 @@ public:
+                                            CUPTI_CB_DOMAIN_DRIVER_API);
+       // Mirror the graph-launch callbacks enabled in init().
+@@ -1313,22 +1385,31 @@ public:
      // Cleanup runs from atexit and may also reach us via a libcupti callback
      // whose caller wasn't built with C++ EH; throwing from here aborts the
      // process. Use <false> + log on the cleanup-path calls.
@@ -421,7 +548,17 @@ index e8c69f3..d23c28a 100644
      if (subscriber) {
        if (auto r = proton::cupti::unsubscribe<false>(subscriber);
            r != CUPTI_SUCCESS) {
-@@ -1375,6 +1433,7 @@ private:
+@@ -1347,6 +1428,9 @@ private:
+   // agent control is up. Modules are tracked for it (cubin metadata) from
+   // the start either way.
+   bool pcSamplingEnabled = false;
++  bool gated = false; // the attach cycle detaches with the gate closed
++  // Every driver API call has a callback for a due detach. Release thread only.
++  bool driverDomainForDetach = false;
+   // What PC sampling costs every process that may sample, set up only once
+   // one will: libnvperf_host (~110 MB) and the gate on every driver API call.
+   // At startup when the environment asks for PC sampling, else when the
+@@ -1375,6 +1459,7 @@ private:
      parcagpu::gate::setOverdueHandler(closeOverdueWindow);
      parcagpu::gate::enable();
      pcArmed.store(true, std::memory_order_release);
@@ -429,7 +566,7 @@ index e8c69f3..d23c28a 100644
      if (subscriber)
        proton::cupti::enableDomain<true>(1, subscriber,
                                          CUPTI_CB_DOMAIN_DRIVER_API);
-@@ -1383,41 +1442,10 @@ private:
+@@ -1383,41 +1468,10 @@ private:
                pcSampling.envSampling ? "" : ": the agent granted a device");
    }
  
@@ -471,7 +608,7 @@ index e8c69f3..d23c28a 100644
    // PCSampling::reattachCupti: on the launching thread, inside its launch
    // callback, with the gate closed. Detaches CUPTI (cuptiFinalize), so that
    // the PC sampling set up next learns every loaded module (pc_sampling.h).
-@@ -1455,27 +1483,213 @@ private:
+@@ -1455,27 +1509,240 @@ private:
      return true;
    }
  
@@ -558,8 +695,17 @@ index e8c69f3..d23c28a 100644
 +        p.subscribeResources();
 +      return;
 +    }
-+    if (p.mayCycle() && p.attachCycle.detachDue(now))
-+      p.cycleDetachDue.store(true, std::memory_order_release);
++    if (p.mayCycle() && p.attachCycle.detachDue(now)) {
++      // The gate holds back only calls with callbacks, and until PC sampling
++      // is armed those are the launches: enable the rest now, and detach from
++      // the next tick on, when calls begun before this have returned.
++      if (p.driverDomainForDetach)
++        p.cycleDetachDue.store(true, std::memory_order_release);
++      else
++        p.driverDomainForDetach =
++            proton::cupti::enableDomain<false>(
++                1, p.subscriber, CUPTI_CB_DOMAIN_DRIVER_API) == CUPTI_SUCCESS;
++    }
 +    if (!p.pcArmed.load(std::memory_order_acquire)) {
 +      if (!p.pcArmRequested.load(std::memory_order_acquire))
 +        return;
@@ -577,13 +723,30 @@ index e8c69f3..d23c28a 100644
 +  }
 +
 +  // On the launching thread, at a launch EXIT, once the attached period is
-+  // over: detaches CUPTI. Only cuptiFinalize ends what CUPTI costs every
-+  // launch; unsubscribing or disabling callbacks and activity leaves most
-+  // of it. cuptiFinalize may be called from a callback.
-+  void cycleDetach() {
++  // over: detaches CUPTI, if the GPU is idle. Only cuptiFinalize ends what
++  // CUPTI costs every launch; unsubscribing or disabling callbacks and
++  // activity leaves most of it.
++  //
++  // cuptiFinalize may block other threads' submissions and wait for GPU work,
++  // and a kernel may need this thread or another to go on before it finishes:
++  // NCCL posts a launched collective's network operations only after the
++  // launch returns. So it runs only once every submitted work has finished,
++  // with further driver calls held at the gate; otherwise they are let go and
++  // the detach is retried later. Returns whether CUPTI was detached.
++  bool cycleDetach() {
++    parcagpu::gate::Closed gate(kDetachCloseTimeoutNs, /*backoff=*/false);
 +    if (cuptiDetached.load(std::memory_order_acquire) || !subscriber ||
 +        !mayCycle())
-+      return;
++      return false;
++    // A capture that began since the caller looked: recording an event would
++    // invalidate it.
++    if (!gate.ok() || g_streamCaptures.load() != 0 ||
++        !gpu_idle::idle(kDetachDrainNs) || g_streamCaptures.load() != 0) {
++      attachCycle.onBusy(nowNs());
++      PLOG_DEBUG(kLogComponent,
++                 "GPU busy or capturing: CUPTI stays attached for now");
++      return false;
++    }
 +    if (pcSamplingEnabled)
 +      pcSampling.keepCubinCopies();
 +    // Kernel records still in CUPTI's buffers; the detach drops them.
@@ -596,7 +759,7 @@ index e8c69f3..d23c28a 100644
 +      PLOG_WARN(r, kLogComponent, "cuptiUnsubscribe failed: %s (%d)",
 +                cuptiResultName(r), r);
 +      g_attachCycling.store(false, std::memory_order_release);
-+      return;
++      return false;
 +    }
 +    subscriber = nullptr;
 +    // The subscription's callbacks go with it.
@@ -611,6 +774,7 @@ index e8c69f3..d23c28a 100644
 +      PLOG_WARN(r, kLogComponent, "cuptiFinalize failed: %s (%d)",
 +                cuptiResultName(r), r);
 +    PLOG_DEBUG(kLogComponent, "CUPTI detached");
++    return true;
 +  }
 +
 +  // Subscribing while a callback from before the detach is still running
@@ -664,7 +828,7 @@ index e8c69f3..d23c28a 100644
 +    if (!haveSubscriber && !settled())
 +      return;
 +    // Driver calls in flight at the detach never get their EXIT callback.
-+    if (pcSamplingEnabled)
++    if (gated || pcSamplingEnabled)
 +      parcagpu::gate::reset();
 +    // Correlation IDs start again from 1, and the records of the launches
 +    // still pending at the detach never arrive.
@@ -696,7 +860,7 @@ index e8c69f3..d23c28a 100644
      try {
        enableCallbacks();
        if (kernelActivityEnabled) {
-@@ -1485,20 +1699,44 @@ private:
+@@ -1485,20 +1752,45 @@ private:
            PLOG_WARN(r, kLogComponent,
                      "cuptiActivityRegisterCallbacks failed: %s (%d)",
                      cuptiResultName(r), r);
@@ -723,6 +887,7 @@ index e8c69f3..d23c28a 100644
 +  // release thread notes the context (noteLaunchContexts).
 +  void onLaunchContext(CUcontext ctx) {
 +    t_lastLaunchContext = ctx;
++    gpu_idle::add(ctx);
 +    std::lock_guard<std::mutex> lock(launchContextsMutex);
 +    newLaunchContexts.push_back(ctx);
 +  }
@@ -745,7 +910,7 @@ index e8c69f3..d23c28a 100644
  
    // One record saying what parcagpu does in this process, so an agent log
    // shows it for every process it attaches to (replayed on attach).
-@@ -1507,16 +1745,25 @@ private:
+@@ -1507,16 +1799,25 @@ private:
      uint32_t cupti = 0;
      proton::cuda::driverGetVersion<false>(&driver);
      proton::cupti::getVersion<false>(&cupti);
@@ -774,7 +939,7 @@ index e8c69f3..d23c28a 100644
                !pcSamplingEnabled       ? "off"
                : pcSampling.envSampling ? "on (environment)"
                                         : "available to the agent (set up on "
-@@ -1578,12 +1825,18 @@ private:
+@@ -1578,12 +1879,18 @@ private:
    // False (retried) while a stream capture is in progress.
    static bool applyAgentConfig(const std::function<void()> &commit) {
      auto &p = CuptiProfiler::instance();
@@ -797,7 +962,23 @@ index e8c69f3..d23c28a 100644
      }
      bool done;
      {
-@@ -2061,6 +2314,12 @@ private:
+@@ -1948,6 +2255,7 @@ private:
+         if (cbid == CUPTI_CBID_RESOURCE_CONTEXT_CREATED) {
+           device_info::onContextCreated(resData->context);
+           parcagpu::agentCtlAddContext(resData->context);
++          gpu_idle::add(resData->context);
+         }
+ 
+         // The rest is for PC sampling (only if enabled)
+@@ -1997,6 +2305,7 @@ private:
+         case CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING: {
+           CUcontext ctx = resData->context;
+           PLOG_DEBUG(kLogComponent, "Context destroying: %p", ctx);
++          gpu_idle::remove(ctx);
+           // Inside the driver, with the context no longer in use.
+           parcagpu::gate::Bypass bypass;
+           profiler.pcSampling.finalize(ctx);
+@@ -2061,6 +2370,12 @@ private:
            else
              launchCorrelationId = correlationId;
  
@@ -810,19 +991,20 @@ index e8c69f3..d23c28a 100644
            // A launch: turn kernel activity on or off if due, and note
            // whether it is on.
            if (!isBlocking) {
-@@ -2151,6 +2410,18 @@ private:
+@@ -2151,6 +2466,19 @@ private:
            return;
          }
  
 +        // The attach cycle's attached period is over: detach CUPTI here,
-+        // inside a launch callback, where cuptiFinalize may be called. Not
-+        // during a stream capture: CUPTI's calls would invalidate it.
++        // inside a launch callback, where cuptiFinalize may be called, if the
++        // GPU is idle. Not during a stream capture: CUPTI's calls would
++        // invalidate it.
 +        if (isKernelLaunchCb &&
 +            profiler.cycleDetachDue.load(std::memory_order_relaxed) &&
 +            g_streamCaptures.load(std::memory_order_relaxed) == 0 &&
 +            profiler.cycleDetachDue.exchange(false,
-+                                             std::memory_order_acq_rel)) {
-+          profiler.cycleDetach();
++                                             std::memory_order_acq_rel) &&
++            profiler.cycleDetach()) {
 +          return;
 +        }
 +
@@ -884,6 +1066,179 @@ index f55ff3e..d75f0e3 100644
    val = std::getenv("PARCAGPU_BLOCKING_THRESHOLD_US");
    if (val) {
      double us = std::atof(val);
+diff --git a/src/gpu_idle.cpp b/src/gpu_idle.cpp
+new file mode 100644
+index 0000000..82b4c29
+--- /dev/null
++++ b/src/gpu_idle.cpp
+@@ -0,0 +1,129 @@
++// Copyright 2026 The Parca Authors
++// SPDX-License-Identifier: Apache-2.0
++
++// GPU idle check (gpu_idle.h) with context-wide events.
++
++#include "gpu_idle.h"
++
++#include <mutex>
++#include <time.h>
++#include <unordered_set>
++#include <vector>
++
++#include "Driver/Dispatch.h"
++#include "Driver/GPU/CudaApi.h"
++#include "agent_ctl.h"
++
++// Proton's CUDA dispatch table lacks the event calls.
++namespace proton::cuda {
++struct ExternLibCudaEvents : public ExternLibBase {
++  using RetType = CUresult;
++  static constexpr const char *name = "libcuda.so.1";
++  static constexpr RetType success = CUDA_SUCCESS;
++  static inline void *lib = nullptr;
++};
++template <bool C> CUresult ctxPushCurrent(CUcontext); // device_info.cpp
++template <bool C> CUresult eventCreate(CUevent *, unsigned int);
++DEFINE_DISPATCH(ExternLibCudaEvents, eventCreate, cuEventCreate, CUevent *,
++                unsigned int)
++template <bool C> CUresult eventDestroy(CUevent);
++DEFINE_DISPATCH(ExternLibCudaEvents, eventDestroy, cuEventDestroy, CUevent)
++template <bool C> CUresult eventQuery(CUevent);
++DEFINE_DISPATCH(ExternLibCudaEvents, eventQuery, cuEventQuery, CUevent)
++template <bool C> CUresult ctxRecordEvent(CUcontext, CUevent);
++DEFINE_DISPATCH(ExternLibCudaEvents, ctxRecordEvent, cuCtxRecordEvent,
++                CUcontext, CUevent)
++} // namespace proton::cuda
++
++namespace parcagpu::gpu_idle {
++
++namespace {
++
++std::mutex g_mutex;
++std::unordered_set<CUcontext> g_contexts; // under g_mutex
++
++bool destroyed(CUresult r) {
++  return r == CUDA_ERROR_INVALID_CONTEXT ||
++         r == CUDA_ERROR_CONTEXT_IS_DESTROYED;
++}
++
++uint64_t nowNs() {
++  struct timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++
++// The current context ctx's submitted work finished by deadlineNs.
++CUresult drain(CUcontext ctx, uint64_t deadlineNs) {
++  CUevent event = nullptr;
++  CUresult r =
++      proton::cuda::eventCreate<false>(&event, CU_EVENT_DISABLE_TIMING);
++  if (r != CUDA_SUCCESS)
++    return r;
++  r = proton::cuda::ctxRecordEvent<false>(ctx, event);
++  if (r == CUDA_SUCCESS) {
++    while ((r = proton::cuda::eventQuery<false>(event)) ==
++               CUDA_ERROR_NOT_READY &&
++           nowNs() < deadlineNs) {
++      struct timespec ts = {0, 50'000};
++      nanosleep(&ts, nullptr);
++    }
++  }
++  proton::cuda::eventDestroy<false>(event);
++  return r;
++}
++
++// ctx has nothing unfinished by deadlineNs, or is gone.
++bool contextIdle(CUcontext ctx, uint64_t deadlineNs) {
++  CUresult r = proton::cuda::ctxPushCurrent<false>(ctx);
++  if (r == CUDA_SUCCESS) {
++    r = drain(ctx, deadlineNs);
++    agentCtlPopContext();
++  }
++  if (destroyed(r)) {
++    remove(ctx);
++    return true;
++  }
++  return r == CUDA_SUCCESS;
++}
++
++} // namespace
++
++bool available() {
++  int version = 0;
++  try {
++    return proton::cuda::driverGetVersion<false>(&version) == CUDA_SUCCESS &&
++           version >= 12050;
++  } catch (...) {
++    return false;
++  }
++}
++
++void add(CUcontext ctx) {
++  std::lock_guard<std::mutex> lock(g_mutex);
++  g_contexts.insert(ctx);
++}
++
++void remove(CUcontext ctx) {
++  std::lock_guard<std::mutex> lock(g_mutex);
++  g_contexts.erase(ctx);
++}
++
++bool idle(uint64_t timeoutNs) {
++  std::vector<CUcontext> contexts;
++  {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    contexts.assign(g_contexts.begin(), g_contexts.end());
++  }
++  const uint64_t deadlineNs = nowNs() + timeoutNs;
++  try {
++    for (CUcontext ctx : contexts)
++      if (!contextIdle(ctx, deadlineNs))
++        return false;
++  } catch (...) {
++    return false;
++  }
++  return true;
++}
++
++} // namespace parcagpu::gpu_idle
+diff --git a/src/gpu_idle.h b/src/gpu_idle.h
+new file mode 100644
+index 0000000..b75624f
+--- /dev/null
++++ b/src/gpu_idle.h
+@@ -0,0 +1,32 @@
++// Copyright 2026 The Parca Authors
++// SPDX-License-Identifier: Apache-2.0
++
++// Whether the GPU has finished all the work submitted to it, found out without
++// ever waiting on that work: a kernel may only finish once the asking thread,
++// or another one, goes on.
++
++#ifndef PARCAGPU_GPU_IDLE_H_
++#define PARCAGPU_GPU_IDLE_H_
++
++#include <cstdint>
++
++#include <cuda.h>
++
++namespace parcagpu::gpu_idle {
++
++// The driver has cuCtxRecordEvent (CUDA 12.5), which idle() needs.
++bool available();
++
++// A context work may be submitted to. One that has been destroyed is dropped
++// by remove() or by the next idle().
++void add(CUcontext ctx);
++void remove(CUcontext ctx);
++
++// Every context's submitted work finished within timeoutNs, by polling an
++// event recorded on each. False on any doubt. Call with the gate closed
++// (pc_gate.h), so that no more work is submitted.
++bool idle(uint64_t timeoutNs);
++
++} // namespace parcagpu::gpu_idle
++
++#endif // PARCAGPU_GPU_IDLE_H_
 diff --git a/src/graph_launches.cpp b/src/graph_launches.cpp
 index 83817d9..155d22d 100644
 --- a/src/graph_launches.cpp
@@ -937,6 +1292,32 @@ index 08469aa..4959745 100644
    // Launches since init, and those of them made with kernel activity on:
    // kernel launches, and graph launches (of which dropped had their records
    // dropped).
+diff --git a/src/pc_gate.h b/src/pc_gate.h
+index 43f582a..57470cc 100644
+--- a/src/pc_gate.h
++++ b/src/pc_gate.h
+@@ -11,9 +11,9 @@
+ 
+ namespace parcagpu::gate {
+ 
+-// The PC sampling gate. Every driver API call passes through it between its
++// The driver call gate. Every driver API call passes through it between its
+ // ENTER and EXIT callbacks, except calls that only wait, query or read
+-// context state ("exempt"). It guards against two hangs:
++// context state ("exempt"). For PC sampling it guards against two hangs:
+ //
+ // - cuptiPCSamplingEnable/Disable/Start/Stop deadlock against another thread
+ //   inside a kernel launch, memset or memcpy: with PC sampling enabled, CUPTI
+@@ -28,6 +28,9 @@ namespace parcagpu::gate {
+ //   the window. So while a window is open (own) only its owner's gated calls
+ //   are admitted; the others wait at ENTER, outside the driver.
+ //
++// The attach cycle also closes it to detach CUPTI with no more work being
++// submitted (cycleDetach in cupti.cpp).
++//
+ // Nothing waits at the gate without a bound. A call waiting for a window
+ // that outlived its deadline closes it itself (the overdue handler), and if
+ // that fails (its owner is inside a driver call) stops honoring it: the gate
 diff --git a/src/pc_sampling.cpp b/src/pc_sampling.cpp
 index db7cba3..35b5432 100644
 --- a/src/pc_sampling.cpp
@@ -993,11 +1374,114 @@ index 4d454d8..619b8f1 100644
  		"--num-gpus=1", "--launch-rate=2000")
  	p.devices(1)
  	slow := func(what string) {
+diff --git a/test/mock_cuda.c b/test/mock_cuda.c
+index fb32f32..750d5cf 100644
+--- a/test/mock_cuda.c
++++ b/test/mock_cuda.c
+@@ -125,3 +125,50 @@ CUresult cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev) {
+   snprintf(pciBusId, len, "0000:%02x:00.0", 0x10 + dev);
+   return CUDA_SUCCESS;
+ }
++
++// A mock GPU for test_detach_wait: kernels launched and finished, and events
++// that complete once the kernels launched before their record have finished.
++static unsigned long gpu_launched, gpu_finished;
++
++void __mock_gpu_launch(void) {
++  __atomic_add_fetch(&gpu_launched, 1, __ATOMIC_SEQ_CST);
++}
++
++void __mock_gpu_finish(void) {
++  __atomic_add_fetch(&gpu_finished, 1, __ATOMIC_SEQ_CST);
++}
++
++int __mock_gpu_busy(void) {
++  return __atomic_load_n(&gpu_finished, __ATOMIC_SEQ_CST) <
++         __atomic_load_n(&gpu_launched, __ATOMIC_SEQ_CST);
++}
++
++struct CUevent_st {
++  unsigned long captured;
++};
++
++CUresult cuEventCreate(CUevent *event, unsigned int flags) {
++  (void)flags;
++  *event = (CUevent)calloc(1, sizeof(struct CUevent_st));
++  return *event ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
++}
++
++CUresult cuCtxRecordEvent(CUcontext ctx, CUevent event) {
++  (void)ctx;
++  event->captured = __atomic_load_n(&gpu_launched, __ATOMIC_SEQ_CST);
++  return CUDA_SUCCESS;
++}
++
++CUresult cuEventQuery(CUevent event) {
++  return __atomic_load_n(&gpu_finished, __ATOMIC_SEQ_CST) >= event->captured
++             ? CUDA_SUCCESS
++             : CUDA_ERROR_NOT_READY;
++}
++
++#undef cuEventDestroy
++CUresult cuEventDestroy_v2(CUevent event) {
++  free(event);
++  return CUDA_SUCCESS;
++}
++
++CUresult cuEventDestroy(CUevent event) { return cuEventDestroy_v2(event); }
 diff --git a/test/mock_cupti.c b/test/mock_cupti.c
-index 96d21de..12b99fa 100644
+index 96d21de..1a4ddc6 100644
 --- a/test/mock_cupti.c
 +++ b/test/mock_cupti.c
-@@ -868,6 +868,34 @@ void __mock_cupti_fire_resource_callbacks(int num_contexts) {
+@@ -1,6 +1,8 @@
++#define _GNU_SOURCE
+ #include <cuda.h>
+ #include <cupti.h>
+ #include <cupti_pcsampling.h>
++#include <dlfcn.h>
+ #include <fcntl.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -263,13 +265,37 @@ CUptiResult cuptiGetContextId(CUcontext context, uint32_t *contextId) {
+   return CUPTI_SUCCESS;
+ }
+ 
+-// Detaches CUPTI: the callbacks enabled so far are gone, as in real CUPTI.
++static int __finalizing, __finalizes, __finalizes_busy;
++
++int __mock_cupti_finalizing(void) {
++  return __atomic_load_n(&__finalizing, __ATOMIC_SEQ_CST);
++}
++int __mock_cupti_finalizes(void) {
++  return __atomic_load_n(&__finalizes, __ATOMIC_SEQ_CST);
++}
++// Calls of cuptiFinalize that found work unfinished on the mock GPU.
++int __mock_cupti_finalizes_busy(void) {
++  return __atomic_load_n(&__finalizes_busy, __ATOMIC_SEQ_CST);
++}
++
++// Detaches CUPTI: the callbacks enabled so far are gone, as in real CUPTI,
++// which may block other threads' submissions and wait for GPU work while it
++// cleans up (test_detach_wait models the GPU, in mock_cuda).
+ CUptiResult cuptiFinalize(void) {
+   fprintf(stderr, "[MOCK_CUPTI] cuptiFinalize()\n");
++  int (*busy)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "__mock_gpu_busy");
++  __atomic_store_n(&__finalizing, 1, __ATOMIC_SEQ_CST);
++  if (busy && busy()) {
++    __atomic_add_fetch(&__finalizes_busy, 1, __ATOMIC_SEQ_CST);
++    while (busy())
++      usleep(100);
++  }
+   __enabled_cb_count = 0;
+   memset(__enabled_domains, 0, sizeof(__enabled_domains));
+   __pc_state_driver_domain(0);
+   __pc_state_finalized();
++  __atomic_add_fetch(&__finalizes, 1, __ATOMIC_SEQ_CST);
++  __atomic_store_n(&__finalizing, 0, __ATOMIC_SEQ_CST);
+   return CUPTI_SUCCESS;
+ }
+ 
+@@ -868,6 +894,34 @@ void __mock_cupti_fire_resource_callbacks(int num_contexts) {
      __mock_reload_module(&resData, &modData);
  }
  
@@ -1155,10 +1639,10 @@ index 0000000..31ab27f
 +exit "$fail"
 diff --git a/test/test_attach_cycle.cpp b/test/test_attach_cycle.cpp
 new file mode 100644
-index 0000000..a77546c
+index 0000000..0f32e04
 --- /dev/null
 +++ b/test/test_attach_cycle.cpp
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,132 @@
 +// Copyright 2026 The Parca Authors
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -1258,12 +1742,32 @@ index 0000000..a77546c
 +  CHECK(std::fabs(scale.graph - 10.0) < 1e-9);
 +}
 +
++// A detach the GPU was too busy for is retried, ever further apart, and the
++// next attached period starts afresh.
++void testBusy() {
++  AttachCycle c;
++  c.init(1000 * kMs, 3000 * kMs, 0, {});
++  c.onBusy(1000 * kMs);
++  CHECK(!c.detachDue(1999 * kMs));
++  CHECK(c.detachDue(2000 * kMs));
++  c.onBusy(2000 * kMs);
++  CHECK(!c.detachDue(3999 * kMs));
++  CHECK(c.detachDue(4000 * kMs));
++  c.onBusy(4000 * kMs);
++  CHECK(!c.detachDue(6999 * kMs));
++  CHECK(c.detachDue(7000 * kMs));
++  c.onDetached(7000 * kMs, {});
++  c.onAttached(10000 * kMs, {});
++  CHECK(c.detachDue(11000 * kMs));
++}
++
 +} // namespace
 +
 +int main() {
 +  testDisabled();
 +  testTiming();
 +  testScale();
++  testBusy();
 +  if (g_failures) {
 +    std::fprintf(stderr, "test_attach_cycle: %d failures\n", g_failures);
 +    return 1;
@@ -1307,3 +1811,220 @@ index 03c1bb1..ce87ecb 100644
  
    // Load kernel names if specified
    KernelNameList *kernel_names = NULL;
+diff --git a/test/test_detach_wait.c b/test/test_detach_wait.c
+new file mode 100644
+index 0000000..b842137
+--- /dev/null
++++ b/test/test_detach_wait.c
+@@ -0,0 +1,211 @@
++// Copyright 2026 The Parca Authors
++// SPDX-License-Identifier: Apache-2.0
++
++// A detach of the attach cycle falls due while a kernel can only finish once
++// the application goes on: the launching thread after the launch returns (as
++// NCCL posts a collective's network operations), or another thread making a
++// driver call. parcagpu must not wait for such a kernel, and must still detach
++// once the GPU is idle, never with work unfinished on it.
++//
++// Usage: test_detach_wait <libparcagpucupti.so>
++
++#define _GNU_SOURCE
++#include <cuda.h>
++#include <cupti.h>
++#include <dlfcn.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++// A scenario that takes this long is deadlocked.
++#define WATCHDOG_SECS 5
++
++static void (*gpu_launch)(void);
++static void (*gpu_finish)(void);
++static int (*gpu_busy)(void);
++static int (*callback_enabled)(CUpti_CallbackDomain, CUpti_CallbackId);
++static int (*finalizing)(void);
++static int (*finalizes)(void);
++static int (*finalizes_busy)(void);
++static CUpti_CallbackFunc *callback;
++
++static const char *scenario;
++static atomic_uint correlation;
++
++static void *sym(const char *name) {
++  void *p = dlsym(RTLD_DEFAULT, name);
++  if (!p) {
++    fprintf(stderr, "missing symbol %s\n", name);
++    exit(1);
++  }
++  return p;
++}
++
++static void watchdog(int sig) {
++  (void)sig;
++  static const char msg[] = "FAIL: deadlock in scenario: ";
++  if (write(STDOUT_FILENO, msg, sizeof(msg) - 1) < 0 ||
++      write(STDOUT_FILENO, scenario, strlen(scenario)) < 0 ||
++      write(STDOUT_FILENO, "\n", 1) < 0) {
++  }
++  _exit(1);
++}
++
++// A driver call, with the callbacks CUPTI would make. As real CUPTI may, a
++// finalize under way holds back submissions.
++static void driver_call(CUpti_CallbackId cbid, void (*work)(void)) {
++  while (finalizing())
++    usleep(100);
++  uint32_t id = atomic_fetch_add(&correlation, 1) + 1;
++  CUpti_CallbackData data = {0};
++  data.functionName = "mock";
++  data.symbolName = "kernel";
++  data.context = (CUcontext)1;
++  data.correlationId = id;
++  data.callbackSite = CUPTI_API_ENTER;
++  if (callback_enabled(CUPTI_CB_DOMAIN_DRIVER_API, cbid))
++    (*callback)(NULL, CUPTI_CB_DOMAIN_DRIVER_API, cbid, &data);
++  while (finalizing())
++    usleep(100);
++  if (work)
++    work();
++  data.callbackSite = CUPTI_API_EXIT;
++  if (callback_enabled(CUPTI_CB_DOMAIN_DRIVER_API, cbid))
++    (*callback)(NULL, CUPTI_CB_DOMAIN_DRIVER_API, cbid, &data);
++}
++
++static void launch(void) {
++  driver_call(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel, gpu_launch);
++}
++
++// Long enough for the attached period to be over, and the retry of an earlier
++// busy detach, as seen by the release thread's 100 ms tick.
++static void await_detach_due(void) { usleep(600 * 1000); }
++
++static atomic_int launched;
++
++// Lets the kernel finish with a driver call of its own, once it is launched.
++static void *other_thread(void *arg) {
++  (void)arg;
++  while (!atomic_load(&launched))
++    usleep(100);
++  usleep(2000);
++  driver_call(CUPTI_DRIVER_TRACE_CBID_cuMemcpyHtoD_v2, gpu_finish);
++  return NULL;
++}
++
++static atomic_int stop;
++
++// Short kernels back to back.
++static void *submitting_thread(void *arg) {
++  (void)arg;
++  while (!atomic_load(&stop)) {
++    launch();
++    usleep(500);
++  }
++  return NULL;
++}
++
++// The GPU, finishing launched kernels on its own.
++static void *gpu_thread(void *arg) {
++  (void)arg;
++  while (!atomic_load(&stop)) {
++    usleep(200);
++    if (gpu_busy())
++      gpu_finish();
++  }
++  return NULL;
++}
++
++int main(int argc, char **argv) {
++  if (argc != 2) {
++    fprintf(stderr, "usage: %s <libparcagpucupti.so>\n", argv[0]);
++    return 1;
++  }
++  setvbuf(stdout, NULL, _IONBF, 0);
++  setenv("PARCAGPU_ATTACH_MS", "100", 1);
++  setenv("PARCAGPU_DETACH_MS", "200", 1);
++  signal(SIGALRM, watchdog);
++
++  void *lib = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);
++  if (!lib) {
++    fprintf(stderr, "dlopen: %s\n", dlerror());
++    return 1;
++  }
++  gpu_launch = (void (*)(void))sym("__mock_gpu_launch");
++  gpu_finish = (void (*)(void))sym("__mock_gpu_finish");
++  gpu_busy = (int (*)(void))sym("__mock_gpu_busy");
++  callback_enabled = (int (*)(CUpti_CallbackDomain, CUpti_CallbackId))sym(
++      "__mock_cupti_is_callback_enabled");
++  finalizing = (int (*)(void))sym("__mock_cupti_finalizing");
++  finalizes = (int (*)(void))sym("__mock_cupti_finalizes");
++  finalizes_busy = (int (*)(void))sym("__mock_cupti_finalizes_busy");
++  int (*init)(void) = (int (*)(void))dlsym(lib, "InitializeInjection");
++  if (!init || init() != 1) {
++    fprintf(stderr, "InitializeInjection failed\n");
++    return 1;
++  }
++  callback = (CUpti_CallbackFunc *)sym("__cupti_runtime_api_callback");
++
++  scenario = "the launching thread finishes the kernel after the launch";
++  await_detach_due();
++  alarm(WATCHDOG_SECS);
++  launch();
++  gpu_finish();
++  alarm(0);
++  printf("ok: %s\n", scenario);
++
++  scenario = "another thread's driver call finishes the kernel";
++  await_detach_due();
++  pthread_t thread;
++  pthread_create(&thread, NULL, other_thread, NULL);
++  alarm(WATCHDOG_SECS);
++  launch();
++  atomic_store(&launched, 1);
++  pthread_join(thread, NULL);
++  alarm(0);
++  printf("ok: %s\n", scenario);
++
++  // With the GPU idle at the launch's return, the detach happens.
++  scenario = "idle GPU";
++  await_detach_due();
++  const int before = finalizes();
++  alarm(WATCHDOG_SECS);
++  driver_call(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel, NULL);
++  alarm(0);
++  if (finalizes() != before + 1) {
++    printf("FAIL: idle GPU: %d detaches, want 1\n", finalizes() - before);
++    return 1;
++  }
++  printf("ok: %s\n", scenario);
++
++  // Detaches while another thread keeps launching.
++  scenario = "another thread keeps launching";
++  const int from = finalizes();
++  pthread_t gpu;
++  pthread_create(&gpu, NULL, gpu_thread, NULL);
++  pthread_create(&thread, NULL, submitting_thread, NULL);
++  alarm(WATCHDOG_SECS * 2);
++  usleep(3000 * 1000);
++  atomic_store(&stop, 1);
++  pthread_join(thread, NULL);
++  pthread_join(gpu, NULL);
++  alarm(0);
++  if (finalizes() == from) {
++    printf("FAIL: %s: never detached\n", scenario);
++    return 1;
++  }
++  printf("ok: %s (%d detaches)\n", scenario, finalizes() - from);
++
++  if (finalizes_busy()) {
++    printf("FAIL: cuptiFinalize ran %d times with the GPU busy\n",
++           finalizes_busy());
++    return 1;
++  }
++  printf("PASS\n");
++  return 0;
++}
